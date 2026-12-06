@@ -13,18 +13,47 @@ def save_portfolio(portfolio):
     with open('portfolio.json', 'w') as f:
         json.dump(portfolio, f)
 
+def fetch_price():
+    response = requests.get('https://api.kraken.com/0/public/Ticker?pair=XBTUSD')
+    data = response.json()
+    price = data['result']['XXBTZUSD']['c'][0]
+    return float(price)
+
 def main():
     portfolio = load_portfolio()
     save_portfolio(portfolio)
 
     if len(sys.argv) > 1 and sys.argv[1] == 'portfolio':
         print(f"Cash: ${portfolio['cash']:,.2f}")
+    elif len(sys.argv) > 1 and sys.argv[1] == 'buy':
+        if len(sys.argv) < 3:
+            print("Usage: python paper_trade.py buy <dollars>")
+            return
+        try:
+            dollars = float(sys.argv[2])
+        except ValueError:
+            print(f"Error: '{sys.argv[2]}' is not a number of dollars.")
+            return
+        if dollars <= 0:
+            print("Error: buy amount must be more than $0.")
+            return
+        if dollars > portfolio['cash']:
+            print(f"Error: not enough cash. You have ${portfolio['cash']:,.2f}.")
+            return
+        try:
+            price = fetch_price()
+        except requests.exceptions.RequestException as e:
+            print(f"Error fetching Bitcoin price: {e}")
+            return
+        btc = dollars / price
+        portfolio['cash'] -= dollars
+        portfolio['holdings']['BTC'] = portfolio['holdings'].get('BTC', 0) + btc
+        save_portfolio(portfolio)
+        print(f"Bought {btc:.8f} BTC for ${dollars:,.2f} at ${price:,.2f}. Cash: ${portfolio['cash']:,.2f}")
     else:
         try:
-            response = requests.get('https://api.kraken.com/0/public/Ticker?pair=XBTUSD')
-            data = response.json()
-            price = data['result']['XXBTZUSD']['c'][0]
-            print(f"BTC: ${float(price):,.2f}")
+            price = fetch_price()
+            print(f"BTC: ${price:,.2f}")
         except requests.exceptions.RequestException as e:
             print(f"Error fetching Bitcoin price: {e}")
 
