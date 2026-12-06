@@ -24,7 +24,19 @@ def main():
     save_portfolio(portfolio)
 
     if len(sys.argv) > 1 and sys.argv[1] == 'portfolio':
+        try:
+            price = fetch_price()
+        except requests.exceptions.RequestException as e:
+            print(f"Error fetching Bitcoin price: {e}")
+            return
+        btc = portfolio['holdings'].get('BTC', 0)
+        btc_value = btc * price
+        total = portfolio['cash'] + btc_value
+        profit = total - 10000
         print(f"Cash: ${portfolio['cash']:,.2f}")
+        print(f"BTC: {btc:.8f} BTC @ ${price:,.2f} = ${btc_value:,.2f}")
+        print(f"Total value: ${total:,.2f}")
+        print(f"Profit/Loss: ${profit:,.2f}")
     elif len(sys.argv) > 1 and sys.argv[1] == 'buy':
         if len(sys.argv) < 3:
             print("Usage: python paper_trade.py buy <dollars>")
@@ -50,6 +62,33 @@ def main():
         portfolio['holdings']['BTC'] = portfolio['holdings'].get('BTC', 0) + btc
         save_portfolio(portfolio)
         print(f"Bought {btc:.8f} BTC for ${dollars:,.2f} at ${price:,.2f}. Cash: ${portfolio['cash']:,.2f}")
+    elif len(sys.argv) > 1 and sys.argv[1] == 'sell':
+        if len(sys.argv) < 3:
+            print("Usage: python paper_trade.py sell <dollars>")
+            return
+        try:
+            dollars = float(sys.argv[2])
+        except ValueError:
+            print(f"Error: '{sys.argv[2]}' is not a number of dollars.")
+            return
+        if dollars <= 0:
+            print("Error: sell amount must be more than $0.")
+            return
+        try:
+            price = fetch_price()
+        except requests.exceptions.RequestException as e:
+            print(f"Error fetching Bitcoin price: {e}")
+            return
+        btc_held = portfolio['holdings'].get('BTC', 0)
+        btc_value = btc_held * price
+        if dollars > btc_value:
+            print(f"Error: not enough BTC. You have ${btc_value:,.2f} worth.")
+            return
+        btc = dollars / price
+        portfolio['cash'] += dollars
+        portfolio['holdings']['BTC'] = btc_held - btc
+        save_portfolio(portfolio)
+        print(f"Sold {btc:.8f} BTC for ${dollars:,.2f} at ${price:,.2f}. Cash: ${portfolio['cash']:,.2f}")
     else:
         try:
             price = fetch_price()
