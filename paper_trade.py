@@ -1,6 +1,7 @@
 import requests
 import json
 import sys
+from datetime import datetime
 
 def load_portfolio():
     try:
@@ -18,6 +19,16 @@ def fetch_price():
     data = response.json()
     price = data['result']['XXBTZUSD']['c'][0]
     return float(price)
+
+def record_trade(portfolio, kind, dollars, btc, price):
+    history = portfolio.setdefault('history', [])
+    history.append({
+        'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'type': kind,
+        'dollars': round(dollars, 2),
+        'btc': btc,
+        'price': price,
+    })
 
 def main():
     portfolio = load_portfolio()
@@ -60,6 +71,7 @@ def main():
         btc = dollars / price
         portfolio['cash'] -= dollars
         portfolio['holdings']['BTC'] = portfolio['holdings'].get('BTC', 0) + btc
+        record_trade(portfolio, 'buy', dollars, btc, price)
         save_portfolio(portfolio)
         print(f"Bought {btc:.8f} BTC for ${dollars:,.2f} at ${price:,.2f}. Cash: ${portfolio['cash']:,.2f}")
     elif len(sys.argv) > 1 and sys.argv[1] == 'sell':
@@ -87,8 +99,16 @@ def main():
         btc = dollars / price
         portfolio['cash'] += dollars
         portfolio['holdings']['BTC'] = btc_held - btc
+        record_trade(portfolio, 'sell', dollars, btc, price)
         save_portfolio(portfolio)
         print(f"Sold {btc:.8f} BTC for ${dollars:,.2f} at ${price:,.2f}. Cash: ${portfolio['cash']:,.2f}")
+    elif len(sys.argv) > 1 and sys.argv[1] == 'history':
+        history = portfolio.get('history', [])
+        if not history:
+            print("No trades yet.")
+            return
+        for trade in history:
+            print(f"{trade['time']}  {trade['type'].upper():4}  ${trade['dollars']:,.2f}  {trade['btc']:.8f} BTC @ ${trade['price']:,.2f}")
     else:
         try:
             price = fetch_price()
