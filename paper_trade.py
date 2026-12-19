@@ -12,6 +12,13 @@ COINS = {
     'XRP': ('XRPUSD', 'XXRPZUSD'),
     'DOGE': ('DOGEUSD', 'XDGUSD'),
     'LTC': ('LTCUSD', 'XLTCZUSD'),
+    'SHIB': ('SHIBUSD', 'XLTCZUSD'),
+    'DOT': ('DOTUSD', 'DOTUSD'),
+    'LINK': ('LINKUSD', 'LINKUSD'),
+    'AVAX': ('AVAXUSD', 'AVAXUSD'),
+    'NEAR': ('NEARUSD', 'NEARUSD'),
+    'ATOM': ('ATOMUSD', 'ATOMUSD'),
+    'UNI': ('UNIUSD', 'UNIUSD'),
 }
 
 STARTING_CASH = 10000
@@ -47,6 +54,36 @@ def fetch_prices(coins):
     response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pairs}')
     data = response.json()
     return {coin: float(data['result'][COINS[coin][1]]['c'][0]) for coin in coins}
+
+
+def fetch_tickers(coins):
+    """Prices plus 24h change (vs today's opening price) for several coins."""
+    pairs = ','.join(COINS[coin][0] for coin in coins)
+    response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pairs}')
+    data = response.json()
+    tickers = {}
+    for coin in coins:
+        entry = data['result'][COINS[coin][1]]
+        price = float(entry['c'][0])
+        opening = float(entry['o'])
+        change = (price - opening) / opening * 100 if opening else 0.0
+        tickers[coin] = {'price': price, 'open': opening, 'change_pct': change}
+    return tickers
+
+
+def coin_stats(portfolio):
+    """Per-coin money in/out/fees from trade history."""
+    stats = {}
+    for trade in portfolio.get('history', []):
+        coin = trade.get('coin', 'BTC')
+        entry = stats.setdefault(coin, {'in': 0.0, 'out': 0.0, 'fees': 0.0})
+        fee = trade.get('fee', 0)
+        entry['fees'] += fee
+        if trade['type'] == 'buy':
+            entry['in'] += trade['dollars']
+        else:
+            entry['out'] += trade['dollars'] - fee
+    return stats
 
 
 def record_trade(portfolio, kind, coin, dollars, amount, price, fee=0.0):
@@ -180,16 +217,7 @@ def build_report(portfolio, prices):
     For each coin: money put in (buys), money taken out (sells, after fees),
     current value of what's still held, and the net result.
     """
-    stats = {}
-    for trade in portfolio.get('history', []):
-        coin = trade.get('coin', 'BTC')
-        entry = stats.setdefault(coin, {'in': 0.0, 'out': 0.0, 'fees': 0.0})
-        fee = trade.get('fee', 0)
-        entry['fees'] += fee
-        if trade['type'] == 'buy':
-            entry['in'] += trade['dollars']
-        else:
-            entry['out'] += trade['dollars'] - fee
+    stats = coin_stats(portfolio)
     for coin, amount in portfolio['holdings'].items():
         if amount > 0:
             stats.setdefault(coin, {'in': 0.0, 'out': 0.0, 'fees': 0.0})
@@ -262,9 +290,11 @@ def main():
             print(f"Error fetching {coin} price: {e}")
     elif command is None:
         try:
-            prices = fetch_prices(list(COINS))
+            tickers = fetch_tickers(list(COINS))
             for coin in COINS:
-                print(f"{coin}: ${prices[coin]:,.2f}")
+                t = tickers[coin]
+                arrow = '▲' if t['change_pct'] >= 0 else '▼'
+                print(f"{coin}: ${t['price']:,.2f}  {arrow} {t['change_pct']:+.2f}% (24h)")
         except requests.exceptions.RequestException as e:
             print(f"Error fetching prices: {e}")
     else:

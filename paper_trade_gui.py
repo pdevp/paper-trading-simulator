@@ -1,144 +1,265 @@
 import tkinter as tk
+from tkinter import ttk
 
 import requests
 
 from paper_trade import (COINS, FEE_RATE, STARTING_CASH, build_report,
-                         load_portfolio, save_portfolio,
-                         fetch_price, fetch_prices, record_trade)
+                         coin_stats, load_portfolio, save_portfolio,
+                         fetch_price, fetch_prices, fetch_tickers, record_trade)
+
+# Dark theme palette
+BG = "#1e1e2e"
+PANEL = "#282840"
+FG = "#e6e6f0"
+MUTED = "#9a9ab0"
+GREEN = "#4ade80"
+RED = "#f87171"
+ACCENT = "#7c6ff0"
+
+REFRESH_MS = 30_000  # auto-refresh prices every 30 seconds
 
 
 class PaperTradeApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Paper Trading Simulator")
-        self.root.geometry("460x600")
-        self.prices = {}  # last known prices, by coin
+        self.root.geometry("720x680")
+        self.root.configure(bg=BG)
+        self.prices = {}
+        self.tickers = {}
+        self.view = 'history'  # or 'report'
 
-        # Coin picker + price
-        top_frame = tk.Frame(root)
-        top_frame.pack(pady=(12, 2))
+        style = ttk.Style()
+        style.theme_use('clam')
+        style.configure('Treeview', background=PANEL, fieldbackground=PANEL,
+                        foreground=FG, rowheight=24, font=("Segoe UI", 10))
+        style.configure('Treeview.Heading', background=BG, foreground=MUTED,
+                        font=("Segoe UI", 10, "bold"))
+        style.map('Treeview', background=[('selected', ACCENT)])
+
+        # --- Header: total value + profit/loss ---
+        header = tk.Frame(root, bg=BG)
+        header.pack(fill='x', padx=16, pady=(14, 4))
+        tk.Label(header, text="Portfolio value", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 10)).pack(anchor='w')
+        self.total_label = tk.Label(header, text="$-", bg=BG, fg=FG,
+                                    font=("Segoe UI", 26, "bold"))
+        self.total_label.pack(anchor='w')
+        self.pl_label = tk.Label(header, text="", bg=BG, fg=MUTED,
+                                 font=("Segoe UI", 12))
+        self.pl_label.pack(anchor='w')
+        self.cash_label = tk.Label(header, text="", bg=BG, fg=MUTED,
+                                   font=("Segoe UI", 11))
+        self.cash_label.pack(anchor='w', pady=(2, 0))
+
+        # --- Holdings table ---
+        tk.Label(root, text="Holdings", bg=BG, fg=FG,
+                 font=("Segoe UI", 12, "bold")).pack(anchor='w', padx=16, pady=(12, 4))
+        columns = ('coin', 'amount', 'price', 'change', 'value', 'pl')
+        self.table = ttk.Treeview(root, columns=columns, show='headings', height=5)
+        self.table.tag_configure('up', foreground=GREEN)
+        self.table.tag_configure('down', foreground=RED)
+        for col, title, width in [('coin', 'Coin', 70), ('amount', 'Amount', 150),
+                                  ('price', 'Price', 110), ('change', '24h', 90),
+                                  ('value', 'Value', 110), ('pl', 'P/L', 110)]:
+            self.table.heading(col, text=title)
+            self.table.column(col, width=width, anchor='e' if col != 'coin' else 'w')
+        self.table.pack(fill='x', padx=16)
+        self.table.bind('<<TreeviewSelect>>', self.on_table_select)
+
+        # --- Trade panel ---
+        trade = tk.Frame(root, bg=PANEL)
+        trade.pack(fill='x', padx=16, pady=14)
+        inner = tk.Frame(trade, bg=PANEL)
+        inner.pack(pady=10)
         self.coin_var = tk.StringVar(value='BTC')
-        tk.OptionMenu(top_frame, self.coin_var, *COINS,
-                      command=lambda _coin: self.refresh()).grid(row=0, column=0, padx=4)
-        self.price_label = tk.Label(top_frame, text="BTC: -", font=("Segoe UI", 16, "bold"))
+        coin_menu = tk.OptionMenu(inner, self.coin_var, *COINS,
+                                  command=lambda _c: self.show_selected_price())
+        coin_menu.config(bg=BG, fg=FG, activebackground=ACCENT,
+                         font=("Segoe UI", 11), highlightthickness=0)
+        coin_menu.grid(row=0, column=0, padx=4)
+        self.price_label = tk.Label(inner, text="-", bg=PANEL, fg=FG,
+                                    font=("Segoe UI", 13, "bold"), width=22)
         self.price_label.grid(row=0, column=1, padx=4)
+        tk.Label(inner, text="$", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 12)).grid(row=0, column=2)
+        self.amount_entry = tk.Entry(inner, width=12, font=("Segoe UI", 12),
+                                     bg=BG, fg=FG, insertbackground=FG)
+        self.amount_entry.grid(row=0, column=3, padx=4)
+        tk.Button(inner, text="Buy", width=8, command=self.buy, bg=GREEN,
+                  fg="#10240f", font=("Segoe UI", 11, "bold"),
+                  relief='flat').grid(row=0, column=4, padx=4)
+        tk.Button(inner, text="Sell", width=8, command=self.sell, bg=RED,
+                  fg="#2b0f0f", font=("Segoe UI", 11, "bold"),
+                  relief='flat').grid(row=0, column=5, padx=4)
+        quick = tk.Frame(trade, bg=PANEL)
+        quick.pack(pady=(0, 10))
+        tk.Label(quick, text="Quick:", bg=PANEL, fg=MUTED).pack(side='left', padx=4)
+        for dollars in (25, 100, 500, 1000):
+            tk.Button(quick, text=f"${dollars}", bg=BG, fg=FG, relief='flat',
+                      command=lambda d=dollars: self.set_amount(d)).pack(side='left', padx=2)
 
-        button_frame = tk.Frame(root)
-        button_frame.pack(pady=(0, 10))
-        tk.Button(button_frame, text="Refresh prices", command=self.refresh).grid(row=0, column=0, padx=4)
-        tk.Button(button_frame, text="Report", command=self.report).grid(row=0, column=1, padx=4)
+        # --- History / Report toggle + list ---
+        toggle = tk.Frame(root, bg=BG)
+        toggle.pack(fill='x', padx=16)
+        self.history_btn = tk.Button(toggle, text="History", relief='flat',
+                                     command=lambda: self.set_view('history'))
+        self.history_btn.pack(side='left', padx=(0, 4))
+        self.report_btn = tk.Button(toggle, text="Report", relief='flat',
+                                    command=lambda: self.set_view('report'))
+        self.report_btn.pack(side='left')
+        tk.Button(toggle, text="Refresh now", relief='flat', bg=BG, fg=MUTED,
+                  command=self.refresh).pack(side='right')
 
-        self.cash_label = tk.Label(root, text="Cash: -", font=("Segoe UI", 12))
-        self.cash_label.pack()
-        self.holdings_label = tk.Label(root, text="", font=("Segoe UI", 12),
-                                       justify="center")
-        self.holdings_label.pack()
-        self.total_label = tk.Label(root, text="Total value: -", font=("Segoe UI", 12))
-        self.total_label.pack()
-        self.pl_label = tk.Label(root, text="Profit/Loss: -", font=("Segoe UI", 12))
-        self.pl_label.pack()
+        list_frame = tk.Frame(root, bg=BG)
+        list_frame.pack(fill='both', expand=True, padx=16, pady=(6, 4))
+        scrollbar = tk.Scrollbar(list_frame)
+        scrollbar.pack(side='right', fill='y')
+        self.listbox = tk.Listbox(list_frame, font=("Consolas", 9), bg=PANEL,
+                                  fg=FG, relief='flat', highlightthickness=0,
+                                  yscrollcommand=scrollbar.set)
+        self.listbox.pack(side='left', fill='both', expand=True)
+        scrollbar.config(command=self.listbox.yview)
 
-        trade_frame = tk.Frame(root)
-        trade_frame.pack(pady=14)
-        tk.Label(trade_frame, text="$").grid(row=0, column=0)
-        self.amount_entry = tk.Entry(trade_frame, width=12)
-        self.amount_entry.grid(row=0, column=1, padx=4)
-        tk.Button(trade_frame, text="Buy", width=8, command=self.buy).grid(row=0, column=2, padx=4)
-        tk.Button(trade_frame, text="Sell", width=8, command=self.sell).grid(row=0, column=3, padx=4)
-
-        self.status_label = tk.Label(root, text="", fg="gray", wraplength=420)
-        self.status_label.pack(pady=6)
-
-        tk.Label(root, text="History", font=("Segoe UI", 11, "bold")).pack(pady=(4, 2))
-        self.history_list = tk.Listbox(root, width=62, height=8, font=("Consolas", 9))
-        self.history_list.pack(pady=(0, 10))
+        self.status_label = tk.Label(root, text="", bg=BG, fg=MUTED,
+                                     font=("Segoe UI", 10), anchor='w')
+        self.status_label.pack(fill='x', padx=16, pady=(2, 10))
 
         self.refresh()
+        self.root.after(REFRESH_MS, self.auto_refresh)
 
-    def set_status(self, text, color):
+    # ---------- helpers ----------
+
+    def set_status(self, text, color=MUTED):
         self.status_label.config(text=text, fg=color)
 
-    def show_history(self, portfolio):
-        self.history_list.delete(0, tk.END)
+    def set_amount(self, dollars):
+        self.amount_entry.delete(0, tk.END)
+        self.amount_entry.insert(0, str(dollars))
+
+    def set_view(self, view):
+        self.view = view
+        self.show_list(load_portfolio())
+
+    def on_table_select(self, _event):
+        selected = self.table.selection()
+        if selected:
+            coin = self.table.item(selected[0])['values'][0]
+            if coin in COINS:
+                self.coin_var.set(coin)
+                self.show_selected_price()
+
+    def show_selected_price(self):
+        coin = self.coin_var.get()
+        if coin in self.tickers:
+            t = self.tickers[coin]
+            arrow = '▲' if t['change_pct'] >= 0 else '▼'
+            self.price_label.config(
+                text=f"${t['price']:,.2f} {arrow}{t['change_pct']:+.2f}%",
+                fg=GREEN if t['change_pct'] >= 0 else RED)
+        elif coin in self.prices:
+            self.price_label.config(text=f"${self.prices[coin]:,.2f}", fg=FG)
+        else:
+            self.price_label.config(text="-", fg=FG)
+
+    # ---------- display ----------
+
+    def show_portfolio(self, portfolio):
+        holdings = {c: a for c, a in portfolio['holdings'].items() if a > 0}
+        self.cash_label.config(text=f"Cash: ${portfolio['cash']:,.2f}")
+        for row in self.table.get_children():
+            self.table.delete(row)
+        total = portfolio['cash']
+        complete = True
+        stats = coin_stats(portfolio)
+        for coin in sorted(holdings):
+            amount = holdings[coin]
+            if coin in self.prices:
+                price = self.prices[coin]
+                value = amount * price
+                total += value
+                change = self.tickers.get(coin, {}).get('change_pct')
+                change_text = f"{change:+.2f}%" if change is not None else "-"
+                entry = stats.get(coin, {'in': 0.0, 'out': 0.0})
+                net = entry['out'] + value - entry['in']
+                pl_text = f"{'+' if net >= 0 else '-'}${abs(net):,.2f}"
+                tag = 'up' if net >= 0 else 'down'
+                self.table.insert('', 'end', tags=(tag,), values=(
+                    coin, f"{amount:.8f}", f"${price:,.2f}",
+                    change_text, f"${value:,.2f}", pl_text))
+            else:
+                complete = False
+                self.table.insert('', 'end', values=(
+                    coin, f"{amount:.8f}", "-", "-", "-", "-"))
+        if not holdings:
+            self.table.insert('', 'end', values=("No coins held", "", "", "", "", ""))
+        if complete:
+            profit = total - STARTING_CASH
+            percent = profit / STARTING_CASH * 100
+            self.total_label.config(text=f"${total:,.2f}")
+            sign = '+' if profit >= 0 else '-'
+            self.pl_label.config(
+                text=f"{sign}${abs(profit):,.2f} ({percent:+.2f}%) all time",
+                fg=GREEN if profit >= 0 else RED)
+        else:
+            self.total_label.config(text="$-")
+            self.pl_label.config(text="prices unavailable", fg=MUTED)
+        self.show_selected_price()
+        self.show_list(portfolio)
+
+    def show_list(self, portfolio):
+        self.history_btn.config(bg=ACCENT if self.view == 'history' else PANEL,
+                                fg=FG)
+        self.report_btn.config(bg=ACCENT if self.view == 'report' else PANEL,
+                               fg=FG)
+        self.listbox.delete(0, tk.END)
+        if self.view == 'report':
+            holdings = {c: a for c, a in portfolio['holdings'].items() if a > 0}
+            prices = {c: self.prices[c] for c in holdings if c in self.prices}
+            for line in build_report(portfolio, prices):
+                self.listbox.insert(tk.END, line)
+            return
         history = portfolio.get('history', [])
         if not history:
-            self.history_list.insert(tk.END, "No trades yet.")
+            self.listbox.insert(tk.END, "No trades yet.")
             return
         for trade in history:
             coin = trade.get('coin', 'BTC')
             amount = trade.get('amount', trade.get('btc', 0))
             fee = trade.get('fee', 0)
             fee_text = f"  (fee ${fee:,.2f})" if fee else ""
-            line = (f"{trade['time']}  {trade['type'].upper():4}  "
-                    f"${trade['dollars']:,.2f}  {amount:.8f} {coin} @ ${trade['price']:,.2f}{fee_text}")
-            self.history_list.insert(tk.END, line)
-        self.history_list.see(tk.END)
+            self.listbox.insert(
+                tk.END,
+                f"{trade['time']}  {trade['type'].upper():4}  "
+                f"${trade['dollars']:,.2f}  {amount:.8f} {coin} "
+                f"@ ${trade['price']:,.2f}{fee_text}")
+        self.listbox.see(tk.END)
 
-    def show_portfolio(self, portfolio):
-        holdings = {coin: amt for coin, amt in portfolio['holdings'].items() if amt > 0}
-        self.cash_label.config(text=f"Cash: ${portfolio['cash']:,.2f}")
-        lines = []
-        total = portfolio['cash']
-        complete = True
-        for coin in sorted(holdings):
-            amount = holdings[coin]
-            if coin in self.prices:
-                value = amount * self.prices[coin]
-                total += value
-                lines.append(f"{coin}: {amount:.8f} = ${value:,.2f}")
-            else:
-                complete = False
-                lines.append(f"{coin}: {amount:.8f}")
-        self.holdings_label.config(text="\n".join(lines) if lines else "No coins held.")
-        if complete:
-            profit = total - STARTING_CASH
-            self.total_label.config(text=f"Total value: ${total:,.2f}")
-            self.pl_label.config(text=f"Profit/Loss: ${profit:,.2f}",
-                                  fg="green" if profit >= 0 else "red")
-        else:
-            self.total_label.config(text="Total value: -")
-            self.pl_label.config(text="Profit/Loss: -", fg="black")
-        self.show_history(portfolio)
+    # ---------- actions ----------
 
     def refresh(self):
         portfolio = load_portfolio()
-        coin = self.coin_var.get()
-        wanted = set(COINS) | set(portfolio['holdings'])
         try:
-            self.prices = fetch_prices(sorted(wanted & set(COINS)))
-            self.price_label.config(text=f"{coin}: ${self.prices[coin]:,.2f}")
-            self.set_status("Prices updated.", "gray")
+            self.tickers = fetch_tickers(list(COINS))
+            self.prices = {coin: t['price'] for coin, t in self.tickers.items()}
+            self.set_status("Prices updated. Auto-refresh every 30s.")
         except requests.exceptions.RequestException as e:
-            self.price_label.config(text=f"{coin}: (price unavailable)")
-            self.set_status(f"Error fetching prices: {e}", "red")
+            self.set_status(f"Error fetching prices: {e}", RED)
         self.show_portfolio(portfolio)
 
-    def report(self):
-        portfolio = load_portfolio()
-        holdings = {coin: amt for coin, amt in portfolio['holdings'].items() if amt > 0}
-        prices = {}
-        if holdings:
-            try:
-                prices = fetch_prices(list(holdings))
-                self.prices.update(prices)
-            except requests.exceptions.RequestException as e:
-                self.set_status(f"Error fetching prices: {e}", "red")
-                return
-        self.history_list.delete(0, tk.END)
-        self.history_list.insert(tk.END, "Profit/Loss report (Refresh restores history)")
-        for line in build_report(portfolio, prices):
-            self.history_list.insert(tk.END, line)
-        self.set_status("Report updated.", "gray")
+    def auto_refresh(self):
+        self.refresh()
+        self.root.after(REFRESH_MS, self.auto_refresh)
 
     def read_amount(self):
         text = self.amount_entry.get().strip()
         try:
             dollars = float(text)
         except ValueError:
-            self.set_status(f"Error: '{text}' is not a number of dollars.", "red")
+            self.set_status(f"Error: '{text}' is not a number of dollars.", RED)
             return None
         if dollars <= 0:
-            self.set_status("Error: amount must be more than $0.", "red")
+            self.set_status("Error: amount must be more than $0.", RED)
             return None
         return dollars
 
@@ -149,12 +270,12 @@ class PaperTradeApp:
         coin = self.coin_var.get()
         portfolio = load_portfolio()
         if dollars > portfolio['cash']:
-            self.set_status(f"Error: not enough cash. You have ${portfolio['cash']:,.2f}.", "red")
+            self.set_status(f"Error: not enough cash. You have ${portfolio['cash']:,.2f}.", RED)
             return
         try:
             price = fetch_price(coin)
         except requests.exceptions.RequestException as e:
-            self.set_status(f"Error fetching {coin} price: {e}", "red")
+            self.set_status(f"Error fetching {coin} price: {e}", RED)
             return
         self.prices[coin] = price
         fee = dollars * FEE_RATE
@@ -163,9 +284,9 @@ class PaperTradeApp:
         portfolio['holdings'][coin] = portfolio['holdings'].get(coin, 0) + amount
         record_trade(portfolio, 'buy', coin, dollars, amount, price, fee)
         save_portfolio(portfolio)
-        self.price_label.config(text=f"{coin}: ${price:,.2f}")
         self.show_portfolio(portfolio)
-        self.set_status(f"Bought {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f} (fee ${fee:,.2f}).", "green")
+        self.set_status(f"Bought {amount:.8f} {coin} for ${dollars:,.2f} "
+                        f"at ${price:,.2f} (fee ${fee:,.2f}).", GREEN)
 
     def sell(self):
         dollars = self.read_amount()
@@ -176,11 +297,11 @@ class PaperTradeApp:
         try:
             price = fetch_price(coin)
         except requests.exceptions.RequestException as e:
-            self.set_status(f"Error fetching {coin} price: {e}", "red")
+            self.set_status(f"Error fetching {coin} price: {e}", RED)
             return
         held = portfolio['holdings'].get(coin, 0)
         if dollars > held * price:
-            self.set_status(f"Error: not enough {coin}. You have ${held * price:,.2f} worth.", "red")
+            self.set_status(f"Error: not enough {coin}. You have ${held * price:,.2f} worth.", RED)
             return
         self.prices[coin] = price
         fee = dollars * FEE_RATE
@@ -189,9 +310,9 @@ class PaperTradeApp:
         portfolio['holdings'][coin] = held - amount
         record_trade(portfolio, 'sell', coin, dollars, amount, price, fee)
         save_portfolio(portfolio)
-        self.price_label.config(text=f"{coin}: ${price:,.2f}")
         self.show_portfolio(portfolio)
-        self.set_status(f"Sold {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f} (fee ${fee:,.2f}).", "green")
+        self.set_status(f"Sold {amount:.8f} {coin} for ${dollars:,.2f} "
+                        f"at ${price:,.2f} (fee ${fee:,.2f}).", GREEN)
 
 
 if __name__ == '__main__':
