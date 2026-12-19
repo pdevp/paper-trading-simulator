@@ -4,8 +4,9 @@ from tkinter import ttk
 import requests
 
 from paper_trade import (COINS, FEE_RATE, STARTING_CASH, build_report,
-                         coin_stats, load_portfolio, save_portfolio,
-                         fetch_price, fetch_prices, fetch_tickers, record_trade)
+                         coin_stats, fetch_ohlc, format_price, load_portfolio,
+                         save_portfolio, fetch_price, fetch_prices,
+                         fetch_tickers, record_trade)
 
 # Dark theme palette
 BG = "#1e1e2e"
@@ -23,10 +24,12 @@ class PaperTradeApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Paper Trading Simulator")
-        self.root.geometry("720x680")
+        self.root.geometry("720x860")
         self.root.configure(bg=BG)
         self.prices = {}
         self.tickers = {}
+        self.chart_range = 168  # hours shown: 24, 168 (7d), 720 (30d)
+        self.chart_cache = {}
         self.view = 'history'  # or 'report'
 
         style = ttk.Style()
@@ -74,7 +77,7 @@ class PaperTradeApp:
         inner.pack(pady=10)
         self.coin_var = tk.StringVar(value='BTC')
         coin_menu = tk.OptionMenu(inner, self.coin_var, *COINS,
-                                  command=lambda _c: self.show_selected_price())
+                                  command=lambda _c: (self.show_selected_price(), self.draw_chart()))
         coin_menu.config(bg=BG, fg=FG, activebackground=ACCENT,
                          font=("Segoe UI", 11), highlightthickness=0)
         coin_menu.grid(row=0, column=0, padx=4)
@@ -98,6 +101,23 @@ class PaperTradeApp:
         for dollars in (25, 100, 500, 1000):
             tk.Button(quick, text=f"${dollars}", bg=BG, fg=FG, relief='flat',
                       command=lambda d=dollars: self.set_amount(d)).pack(side='left', padx=2)
+
+        # --- Price chart ---
+        chart_head = tk.Frame(root, bg=BG)
+        chart_head.pack(fill='x', padx=16)
+        self.chart_title = tk.Label(chart_head, text="Price chart", bg=BG, fg=FG,
+                                    font=("Segoe UI", 12, "bold"))
+        self.chart_title.pack(side='left')
+        self.range_btns = {}
+        for label, hours in [('24H', 24), ('7D', 168), ('30D', 720)]:
+            btn = tk.Button(chart_head, text=label, relief='flat',
+                            command=lambda h=hours: self.set_range(h))
+            btn.pack(side='right', padx=2)
+            self.range_btns[hours] = btn
+        self.chart = tk.Canvas(root, height=170, bg=PANEL,
+                               highlightthickness=0)
+        self.chart.pack(fill='x', padx=16, pady=(4, 12))
+        self.chart.bind('<Configure>', lambda _e: self.draw_chart())
 
         # --- History / Report toggle + list ---
         toggle = tk.Frame(root, bg=BG)
@@ -148,6 +168,7 @@ class PaperTradeApp:
             if coin in COINS:
                 self.coin_var.set(coin)
                 self.show_selected_price()
+                self.draw_chart()
 
     def show_selected_price(self):
         coin = self.coin_var.get()
@@ -155,10 +176,10 @@ class PaperTradeApp:
             t = self.tickers[coin]
             arrow = '▲' if t['change_pct'] >= 0 else '▼'
             self.price_label.config(
-                text=f"${t['price']:,.2f} {arrow}{t['change_pct']:+.2f}%",
+                text=f"{format_price(t['price'])} {arrow}{t['change_pct']:+.2f}%",
                 fg=GREEN if t['change_pct'] >= 0 else RED)
         elif coin in self.prices:
-            self.price_label.config(text=f"${self.prices[coin]:,.2f}", fg=FG)
+            self.price_label.config(text=format_price(self.prices[coin]), fg=FG)
         else:
             self.price_label.config(text="-", fg=FG)
 
@@ -185,7 +206,7 @@ class PaperTradeApp:
                 pl_text = f"{'+' if net >= 0 else '-'}${abs(net):,.2f}"
                 tag = 'up' if net >= 0 else 'down'
                 self.table.insert('', 'end', tags=(tag,), values=(
-                    coin, f"{amount:.8f}", f"${price:,.2f}",
+                    coin, f"{amount:.8f}", format_price(price),
                     change_text, f"${value:,.2f}", pl_text))
             else:
                 complete = False
@@ -238,6 +259,7 @@ class PaperTradeApp:
     # ---------- actions ----------
 
     def refresh(self):
+        self.chart_cache.clear()
         portfolio = load_portfolio()
         try:
             self.tickers = fetch_tickers(list(COINS))
@@ -246,6 +268,59 @@ class PaperTradeApp:
         except requests.exceptions.RequestException as e:
             self.set_status(f"Error fetching prices: {e}", RED)
         self.show_portfolio(portfolio)
+
+    def set_range(self, hours):
+        self.chart_range = hours
+        self.draw_chart()
+
+    def draw_chart(self):
+        coin = self.coin_var.get()
+        for hours, btn in self.range_btns.items():
+            btn.config(bg=ACCENT if hours == self.chart_range else PANEL, fg=FG)
+        self.chart_title.config(text=f"{coin} price chart")
+        canvas = self.chart
+        canvas.delete('all')
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
+        if width < 50:
+            return
+        if coin not in self.chart_cache:
+            try:
+                self.chart_cache[coin] = fetch_ohlc(coin)
+            except (requests.exceptions.RequestException, KeyError) as e:
+                canvas.create_text(width // 2, height // 2, fill=MUTED,
+                                   text=f"Chart unavailable: {e}")
+                return
+        closes = self.chart_cache[coin][-self.chart_range:]
+        if len(closes) < 2:
+            return
+        low, high = min(closes), max(closes)
+        span = (high - low) or 1
+        pad_x, pad_top, pad_bottom = 8, 18, 18
+        points = []
+        for i, close in enumerate(closes):
+            x = pad_x + i * (width - 2 * pad_x) / (len(closes) - 1)
+            y = pad_top + (high - close) / span * (height - pad_top - pad_bottom)
+            points.extend([x, y])
+        color = GREEN if closes[-1] >= closes[0] else RED
+        # filled area under the line
+        area = points + [width - pad_x, height - pad_bottom,
+                         pad_x, height - pad_bottom]
+        canvas.create_polygon(area, fill="#2e2e4a", outline="")
+        canvas.create_line(points, fill=color, width=2, smooth=True)
+        change = (closes[-1] - closes[0]) / closes[0] * 100
+        canvas.create_text(pad_x, 9, anchor='w', fill=MUTED,
+                           font=("Segoe UI", 9),
+                           text=f"High {format_price(high)}")
+        canvas.create_text(width - pad_x, 9, anchor='e', fill=color,
+                           font=("Segoe UI", 9, "bold"),
+                           text=f"{change:+.2f}%")
+        canvas.create_text(pad_x, height - 9, anchor='w', fill=MUTED,
+                           font=("Segoe UI", 9),
+                           text=f"Low {format_price(low)}")
+        canvas.create_text(width - pad_x, height - 9, anchor='e', fill=FG,
+                           font=("Segoe UI", 9),
+                           text=f"Now {format_price(closes[-1])}")
 
     def auto_refresh(self):
         self.refresh()

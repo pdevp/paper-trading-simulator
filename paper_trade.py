@@ -12,7 +12,7 @@ COINS = {
     'XRP': ('XRPUSD', 'XXRPZUSD'),
     'DOGE': ('DOGEUSD', 'XDGUSD'),
     'LTC': ('LTCUSD', 'XLTCZUSD'),
-    'SHIB': ('SHIBUSD', 'XLTCZUSD'),
+    'SHIB': ('SHIBUSD', 'SHIBUSD'),
     'DOT': ('DOTUSD', 'DOTUSD'),
     'LINK': ('LINKUSD', 'LINKUSD'),
     'AVAX': ('AVAXUSD', 'AVAXUSD'),
@@ -69,6 +69,25 @@ def fetch_tickers(coins):
         change = (price - opening) / opening * 100 if opening else 0.0
         tickers[coin] = {'price': price, 'open': opening, 'change_pct': change}
     return tickers
+
+
+def format_price(price):
+    """Dollar price with enough decimals for sub-cent coins like SHIB."""
+    if price >= 1:
+        return f"${price:,.2f}"
+    if price >= 0.01:
+        return f"${price:,.4f}"
+    return f"${price:,.8f}".rstrip('0')
+
+
+def fetch_ohlc(coin, interval=60):
+    """Hourly closing prices for a coin, oldest first (about 30 days)."""
+    pair, key = COINS[coin]
+    response = requests.get(
+        f'https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval}')
+    data = response.json()
+    candles = data['result'][key]
+    return [float(candle[4]) for candle in candles]
 
 
 def coin_stats(portfolio):
@@ -294,7 +313,7 @@ def main():
             for coin in COINS:
                 t = tickers[coin]
                 arrow = '▲' if t['change_pct'] >= 0 else '▼'
-                print(f"{coin}: ${t['price']:,.2f}  {arrow} {t['change_pct']:+.2f}% (24h)")
+                print(f"{coin}: {format_price(t['price'])}  {arrow} {t['change_pct']:+.2f}% (24h)")
         except requests.exceptions.RequestException as e:
             print(f"Error fetching prices: {e}")
     else:
