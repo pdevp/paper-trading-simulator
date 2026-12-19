@@ -16,6 +16,9 @@ COINS = {
 
 STARTING_CASH = 10000
 
+# Simulated exchange fee, like Kraken's taker fee: 0.26% of each trade.
+FEE_RATE = 0.0026
+
 
 def load_portfolio():
     try:
@@ -46,7 +49,7 @@ def fetch_prices(coins):
     return {coin: float(data['result'][COINS[coin][1]]['c'][0]) for coin in coins}
 
 
-def record_trade(portfolio, kind, coin, dollars, amount, price):
+def record_trade(portfolio, kind, coin, dollars, amount, price, fee=0.0):
     history = portfolio.setdefault('history', [])
     history.append({
         'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
@@ -55,6 +58,7 @@ def record_trade(portfolio, kind, coin, dollars, amount, price):
         'dollars': round(dollars, 2),
         'amount': amount,
         'price': price,
+        'fee': round(fee, 4),
     })
 
 
@@ -120,12 +124,14 @@ def buy(portfolio, args):
     except requests.exceptions.RequestException as e:
         print(f"Error fetching {coin} price: {e}")
         return
-    amount = dollars / price
+    fee = dollars * FEE_RATE
+    amount = (dollars - fee) / price
     portfolio['cash'] -= dollars
     portfolio['holdings'][coin] = portfolio['holdings'].get(coin, 0) + amount
-    record_trade(portfolio, 'buy', coin, dollars, amount, price)
+    record_trade(portfolio, 'buy', coin, dollars, amount, price, fee)
     save_portfolio(portfolio)
-    print(f"Bought {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f}. Cash: ${portfolio['cash']:,.2f}")
+    print(f"Bought {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f} "
+          f"(fee ${fee:,.2f}). Cash: ${portfolio['cash']:,.2f}")
 
 
 def sell(portfolio, args):
@@ -143,12 +149,14 @@ def sell(portfolio, args):
     if dollars > held_value:
         print(f"Error: not enough {coin}. You have ${held_value:,.2f} worth.")
         return
+    fee = dollars * FEE_RATE
     amount = dollars / price
-    portfolio['cash'] += dollars
+    portfolio['cash'] += dollars - fee
     portfolio['holdings'][coin] = held - amount
-    record_trade(portfolio, 'sell', coin, dollars, amount, price)
+    record_trade(portfolio, 'sell', coin, dollars, amount, price, fee)
     save_portfolio(portfolio)
-    print(f"Sold {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f}. Cash: ${portfolio['cash']:,.2f}")
+    print(f"Sold {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f} "
+          f"(fee ${fee:,.2f}). Cash: ${portfolio['cash']:,.2f}")
 
 
 def show_history(portfolio):
@@ -161,7 +169,69 @@ def show_history(portfolio):
         # they were all BTC trades stored under 'btc'.
         coin = trade.get('coin', 'BTC')
         amount = trade.get('amount', trade.get('btc', 0))
-        print(f"{trade['time']}  {trade['type'].upper():4}  ${trade['dollars']:,.2f}  {amount:.8f} {coin} @ ${trade['price']:,.2f}")
+        fee = trade.get('fee', 0)
+        fee_text = f"  (fee ${fee:,.2f})" if fee else ""
+        print(f"{trade['time']}  {trade['type'].upper():4}  ${trade['dollars']:,.2f}  {amount:.8f} {coin} @ ${trade['price']:,.2f}{fee_text}")
+
+
+def build_report(portfolio, prices):
+    """Per-coin profit/loss lines, from trade history plus current prices.
+
+    For each coin: money put in (buys), money taken out (sells, after fees),
+    current value of what's still held, and the net result.
+    """
+    stats = {}
+    for trade in portfolio.get('history', []):
+        coin = trade.get('coin', 'BTC')
+        entry = stats.setdefault(coin, {'in': 0.0, 'out': 0.0, 'fees': 0.0})
+        fee = trade.get('fee', 0)
+        entry['fees'] += fee
+        if trade['type'] == 'buy':
+            entry['in'] += trade['dollars']
+        else:
+            entry['out'] += trade['dollars'] - fee
+    for coin, amount in portfolio['holdings'].items():
+        if amount > 0:
+            stats.setdefault(coin, {'in': 0.0, 'out': 0.0, 'fees': 0.0})
+
+    lines = []
+    total_in = total_out = total_value = total_fees = 0.0
+    for coin in sorted(stats):
+        entry = stats[coin]
+        held = portfolio['holdings'].get(coin, 0)
+        value = held * prices.get(coin, 0) if held > 0 else 0.0
+        net = entry['out'] + value - entry['in']
+        percent = (net / entry['in'] * 100) if entry['in'] else 0.0
+        lines.append(
+            f"{coin}: in ${entry['in']:,.2f}, out ${entry['out']:,.2f}, "
+            f"held ${value:,.2f}, fees ${entry['fees']:,.2f} "
+            f"-> {'+' if net >= 0 else '-'}${abs(net):,.2f} ({percent:+.2f}%)")
+        total_in += entry['in']
+        total_out += entry['out']
+        total_value += value
+        total_fees += entry['fees']
+    if not lines:
+        return ["No trades yet."]
+    total_net = total_out + total_value - total_in
+    total_percent = (total_net / total_in * 100) if total_in else 0.0
+    lines.append(
+        f"TOTAL: in ${total_in:,.2f}, out ${total_out:,.2f}, "
+        f"held ${total_value:,.2f}, fees ${total_fees:,.2f} "
+        f"-> {'+' if total_net >= 0 else '-'}${abs(total_net):,.2f} ({total_percent:+.2f}%)")
+    return lines
+
+
+def show_report(portfolio):
+    holdings = {coin: amt for coin, amt in portfolio['holdings'].items() if amt > 0}
+    prices = {}
+    if holdings:
+        try:
+            prices = fetch_prices(list(holdings))
+        except requests.exceptions.RequestException as e:
+            print(f"Error fetching prices: {e}")
+            return
+    for line in build_report(portfolio, prices):
+        print(line)
 
 
 def main():
@@ -179,6 +249,8 @@ def main():
         sell(portfolio, args)
     elif command == 'history':
         show_history(portfolio)
+    elif command == 'report':
+        show_report(portfolio)
     elif command == 'price':
         coin = args[0].upper() if args else 'BTC'
         if coin not in COINS:
@@ -198,7 +270,7 @@ def main():
     else:
         print(f"Unknown command '{command}'.")
         print("Usage: python paper_trade.py [portfolio | buy [COIN] <dollars> | "
-              "sell [COIN] <dollars> | history | price [COIN]]")
+              "sell [COIN] <dollars> | history | report | price [COIN]]")
         print(f"Coins: {', '.join(COINS)}")
 
 
