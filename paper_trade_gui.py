@@ -2,7 +2,8 @@ import tkinter as tk
 
 import requests
 
-from paper_trade import (COINS, STARTING_CASH, load_portfolio, save_portfolio,
+from paper_trade import (COINS, FEE_RATE, STARTING_CASH, build_report,
+                         load_portfolio, save_portfolio,
                          fetch_price, fetch_prices, record_trade)
 
 
@@ -22,7 +23,10 @@ class PaperTradeApp:
         self.price_label = tk.Label(top_frame, text="BTC: -", font=("Segoe UI", 16, "bold"))
         self.price_label.grid(row=0, column=1, padx=4)
 
-        tk.Button(root, text="Refresh prices", command=self.refresh).pack(pady=(0, 10))
+        button_frame = tk.Frame(root)
+        button_frame.pack(pady=(0, 10))
+        tk.Button(button_frame, text="Refresh prices", command=self.refresh).grid(row=0, column=0, padx=4)
+        tk.Button(button_frame, text="Report", command=self.report).grid(row=0, column=1, padx=4)
 
         self.cash_label = tk.Label(root, text="Cash: -", font=("Segoe UI", 12))
         self.cash_label.pack()
@@ -63,8 +67,10 @@ class PaperTradeApp:
         for trade in history:
             coin = trade.get('coin', 'BTC')
             amount = trade.get('amount', trade.get('btc', 0))
+            fee = trade.get('fee', 0)
+            fee_text = f"  (fee ${fee:,.2f})" if fee else ""
             line = (f"{trade['time']}  {trade['type'].upper():4}  "
-                    f"${trade['dollars']:,.2f}  {amount:.8f} {coin} @ ${trade['price']:,.2f}")
+                    f"${trade['dollars']:,.2f}  {amount:.8f} {coin} @ ${trade['price']:,.2f}{fee_text}")
             self.history_list.insert(tk.END, line)
         self.history_list.see(tk.END)
 
@@ -107,6 +113,23 @@ class PaperTradeApp:
             self.set_status(f"Error fetching prices: {e}", "red")
         self.show_portfolio(portfolio)
 
+    def report(self):
+        portfolio = load_portfolio()
+        holdings = {coin: amt for coin, amt in portfolio['holdings'].items() if amt > 0}
+        prices = {}
+        if holdings:
+            try:
+                prices = fetch_prices(list(holdings))
+                self.prices.update(prices)
+            except requests.exceptions.RequestException as e:
+                self.set_status(f"Error fetching prices: {e}", "red")
+                return
+        self.history_list.delete(0, tk.END)
+        self.history_list.insert(tk.END, "Profit/Loss report (Refresh restores history)")
+        for line in build_report(portfolio, prices):
+            self.history_list.insert(tk.END, line)
+        self.set_status("Report updated.", "gray")
+
     def read_amount(self):
         text = self.amount_entry.get().strip()
         try:
@@ -134,14 +157,15 @@ class PaperTradeApp:
             self.set_status(f"Error fetching {coin} price: {e}", "red")
             return
         self.prices[coin] = price
-        amount = dollars / price
+        fee = dollars * FEE_RATE
+        amount = (dollars - fee) / price
         portfolio['cash'] -= dollars
         portfolio['holdings'][coin] = portfolio['holdings'].get(coin, 0) + amount
-        record_trade(portfolio, 'buy', coin, dollars, amount, price)
+        record_trade(portfolio, 'buy', coin, dollars, amount, price, fee)
         save_portfolio(portfolio)
         self.price_label.config(text=f"{coin}: ${price:,.2f}")
         self.show_portfolio(portfolio)
-        self.set_status(f"Bought {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f}.", "green")
+        self.set_status(f"Bought {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f} (fee ${fee:,.2f}).", "green")
 
     def sell(self):
         dollars = self.read_amount()
@@ -159,14 +183,15 @@ class PaperTradeApp:
             self.set_status(f"Error: not enough {coin}. You have ${held * price:,.2f} worth.", "red")
             return
         self.prices[coin] = price
+        fee = dollars * FEE_RATE
         amount = dollars / price
-        portfolio['cash'] += dollars
+        portfolio['cash'] += dollars - fee
         portfolio['holdings'][coin] = held - amount
-        record_trade(portfolio, 'sell', coin, dollars, amount, price)
+        record_trade(portfolio, 'sell', coin, dollars, amount, price, fee)
         save_portfolio(portfolio)
         self.price_label.config(text=f"{coin}: ${price:,.2f}")
         self.show_portfolio(portfolio)
-        self.set_status(f"Sold {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f}.", "green")
+        self.set_status(f"Sold {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f} (fee ${fee:,.2f}).", "green")
 
 
 if __name__ == '__main__':
