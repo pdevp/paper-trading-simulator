@@ -2,27 +2,33 @@ import tkinter as tk
 
 import requests
 
-from paper_trade import load_portfolio, save_portfolio, fetch_price, record_trade
-
-STARTING_CASH = 10000
+from paper_trade import (COINS, STARTING_CASH, load_portfolio, save_portfolio,
+                         fetch_price, fetch_prices, record_trade)
 
 
 class PaperTradeApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Paper Trading Simulator")
-        self.root.geometry("430x540")
-        self.price = None  # last known BTC price
+        self.root.geometry("460x600")
+        self.prices = {}  # last known prices, by coin
 
-        self.price_label = tk.Label(root, text="BTC: -", font=("Segoe UI", 16, "bold"))
-        self.price_label.pack(pady=(12, 2))
+        # Coin picker + price
+        top_frame = tk.Frame(root)
+        top_frame.pack(pady=(12, 2))
+        self.coin_var = tk.StringVar(value='BTC')
+        tk.OptionMenu(top_frame, self.coin_var, *COINS,
+                      command=lambda _coin: self.refresh()).grid(row=0, column=0, padx=4)
+        self.price_label = tk.Label(top_frame, text="BTC: -", font=("Segoe UI", 16, "bold"))
+        self.price_label.grid(row=0, column=1, padx=4)
 
-        tk.Button(root, text="Refresh price", command=self.refresh).pack(pady=(0, 10))
+        tk.Button(root, text="Refresh prices", command=self.refresh).pack(pady=(0, 10))
 
         self.cash_label = tk.Label(root, text="Cash: -", font=("Segoe UI", 12))
         self.cash_label.pack()
-        self.btc_label = tk.Label(root, text="BTC: -", font=("Segoe UI", 12))
-        self.btc_label.pack()
+        self.holdings_label = tk.Label(root, text="", font=("Segoe UI", 12),
+                                       justify="center")
+        self.holdings_label.pack()
         self.total_label = tk.Label(root, text="Total value: -", font=("Segoe UI", 12))
         self.total_label.pack()
         self.pl_label = tk.Label(root, text="Profit/Loss: -", font=("Segoe UI", 12))
@@ -36,11 +42,11 @@ class PaperTradeApp:
         tk.Button(trade_frame, text="Buy", width=8, command=self.buy).grid(row=0, column=2, padx=4)
         tk.Button(trade_frame, text="Sell", width=8, command=self.sell).grid(row=0, column=3, padx=4)
 
-        self.status_label = tk.Label(root, text="", fg="gray", wraplength=390)
+        self.status_label = tk.Label(root, text="", fg="gray", wraplength=420)
         self.status_label.pack(pady=6)
 
         tk.Label(root, text="History", font=("Segoe UI", 11, "bold")).pack(pady=(4, 2))
-        self.history_list = tk.Listbox(root, width=58, height=8, font=("Consolas", 9))
+        self.history_list = tk.Listbox(root, width=62, height=8, font=("Consolas", 9))
         self.history_list.pack(pady=(0, 10))
 
         self.refresh()
@@ -55,37 +61,50 @@ class PaperTradeApp:
             self.history_list.insert(tk.END, "No trades yet.")
             return
         for trade in history:
+            coin = trade.get('coin', 'BTC')
+            amount = trade.get('amount', trade.get('btc', 0))
             line = (f"{trade['time']}  {trade['type'].upper():4}  "
-                    f"${trade['dollars']:,.2f}  {trade['btc']:.8f} BTC @ ${trade['price']:,.2f}")
+                    f"${trade['dollars']:,.2f}  {amount:.8f} {coin} @ ${trade['price']:,.2f}")
             self.history_list.insert(tk.END, line)
         self.history_list.see(tk.END)
 
     def show_portfolio(self, portfolio):
-        btc = portfolio['holdings'].get('BTC', 0)
+        holdings = {coin: amt for coin, amt in portfolio['holdings'].items() if amt > 0}
         self.cash_label.config(text=f"Cash: ${portfolio['cash']:,.2f}")
-        if self.price is not None:
-            value = btc * self.price
-            total = portfolio['cash'] + value
+        lines = []
+        total = portfolio['cash']
+        complete = True
+        for coin in sorted(holdings):
+            amount = holdings[coin]
+            if coin in self.prices:
+                value = amount * self.prices[coin]
+                total += value
+                lines.append(f"{coin}: {amount:.8f} = ${value:,.2f}")
+            else:
+                complete = False
+                lines.append(f"{coin}: {amount:.8f}")
+        self.holdings_label.config(text="\n".join(lines) if lines else "No coins held.")
+        if complete:
             profit = total - STARTING_CASH
-            self.btc_label.config(text=f"BTC: {btc:.8f} = ${value:,.2f}")
             self.total_label.config(text=f"Total value: ${total:,.2f}")
             self.pl_label.config(text=f"Profit/Loss: ${profit:,.2f}",
                                   fg="green" if profit >= 0 else "red")
         else:
-            self.btc_label.config(text=f"BTC: {btc:.8f}")
             self.total_label.config(text="Total value: -")
             self.pl_label.config(text="Profit/Loss: -", fg="black")
         self.show_history(portfolio)
 
     def refresh(self):
         portfolio = load_portfolio()
+        coin = self.coin_var.get()
+        wanted = set(COINS) | set(portfolio['holdings'])
         try:
-            self.price = fetch_price()
-            self.price_label.config(text=f"BTC: ${self.price:,.2f}")
-            self.set_status("Price updated.", "gray")
+            self.prices = fetch_prices(sorted(wanted & set(COINS)))
+            self.price_label.config(text=f"{coin}: ${self.prices[coin]:,.2f}")
+            self.set_status("Prices updated.", "gray")
         except requests.exceptions.RequestException as e:
-            self.price_label.config(text="BTC: (price unavailable)")
-            self.set_status(f"Error fetching Bitcoin price: {e}", "red")
+            self.price_label.config(text=f"{coin}: (price unavailable)")
+            self.set_status(f"Error fetching prices: {e}", "red")
         self.show_portfolio(portfolio)
 
     def read_amount(self):
@@ -104,48 +123,50 @@ class PaperTradeApp:
         dollars = self.read_amount()
         if dollars is None:
             return
+        coin = self.coin_var.get()
         portfolio = load_portfolio()
         if dollars > portfolio['cash']:
             self.set_status(f"Error: not enough cash. You have ${portfolio['cash']:,.2f}.", "red")
             return
         try:
-            price = fetch_price()
+            price = fetch_price(coin)
         except requests.exceptions.RequestException as e:
-            self.set_status(f"Error fetching Bitcoin price: {e}", "red")
+            self.set_status(f"Error fetching {coin} price: {e}", "red")
             return
-        self.price = price
-        btc = dollars / price
+        self.prices[coin] = price
+        amount = dollars / price
         portfolio['cash'] -= dollars
-        portfolio['holdings']['BTC'] = portfolio['holdings'].get('BTC', 0) + btc
-        record_trade(portfolio, 'buy', dollars, btc, price)
+        portfolio['holdings'][coin] = portfolio['holdings'].get(coin, 0) + amount
+        record_trade(portfolio, 'buy', coin, dollars, amount, price)
         save_portfolio(portfolio)
-        self.price_label.config(text=f"BTC: ${price:,.2f}")
+        self.price_label.config(text=f"{coin}: ${price:,.2f}")
         self.show_portfolio(portfolio)
-        self.set_status(f"Bought {btc:.8f} BTC for ${dollars:,.2f} at ${price:,.2f}.", "green")
+        self.set_status(f"Bought {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f}.", "green")
 
     def sell(self):
         dollars = self.read_amount()
         if dollars is None:
             return
+        coin = self.coin_var.get()
         portfolio = load_portfolio()
         try:
-            price = fetch_price()
+            price = fetch_price(coin)
         except requests.exceptions.RequestException as e:
-            self.set_status(f"Error fetching Bitcoin price: {e}", "red")
+            self.set_status(f"Error fetching {coin} price: {e}", "red")
             return
-        btc_held = portfolio['holdings'].get('BTC', 0)
-        if dollars > btc_held * price:
-            self.set_status(f"Error: not enough BTC. You have ${btc_held * price:,.2f} worth.", "red")
+        held = portfolio['holdings'].get(coin, 0)
+        if dollars > held * price:
+            self.set_status(f"Error: not enough {coin}. You have ${held * price:,.2f} worth.", "red")
             return
-        self.price = price
-        btc = dollars / price
+        self.prices[coin] = price
+        amount = dollars / price
         portfolio['cash'] += dollars
-        portfolio['holdings']['BTC'] = btc_held - btc
-        record_trade(portfolio, 'sell', dollars, btc, price)
+        portfolio['holdings'][coin] = held - amount
+        record_trade(portfolio, 'sell', coin, dollars, amount, price)
         save_portfolio(portfolio)
-        self.price_label.config(text=f"BTC: ${price:,.2f}")
+        self.price_label.config(text=f"{coin}: ${price:,.2f}")
         self.show_portfolio(portfolio)
-        self.set_status(f"Sold {btc:.8f} BTC for ${dollars:,.2f} at ${price:,.2f}.", "green")
+        self.set_status(f"Sold {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f}.", "green")
 
 
 if __name__ == '__main__':
