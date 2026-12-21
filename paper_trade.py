@@ -27,17 +27,33 @@ STARTING_CASH = 10000
 FEE_RATE = 0.0026
 
 
-def load_portfolio():
+def normalize_portfolio(portfolio):
+    """Fill in keys added by newer features so old portfolio files work."""
+    portfolio.setdefault('cash', STARTING_CASH)
+    portfolio.setdefault('holdings', {})
+    portfolio.setdefault('history', [])
+    portfolio.setdefault('orders', [])
+    portfolio.setdefault('alerts', [])
+    if 'next_order_id' not in portfolio:
+        portfolio['next_order_id'] = max(
+            (order.get('id', 0) for order in portfolio['orders']), default=0) + 1
+    if 'next_alert_id' not in portfolio:
+        portfolio['next_alert_id'] = max(
+            (alert.get('id', 0) for alert in portfolio['alerts']), default=0) + 1
+    return portfolio
+
+
+def load_portfolio(path='portfolio.json'):
     try:
-        with open('portfolio.json', 'r') as f:
-            return json.load(f)
+        with open(path, 'r') as f:
+            return normalize_portfolio(json.load(f))
     except FileNotFoundError:
-        return {'cash': STARTING_CASH, 'holdings': {}}
+        return normalize_portfolio({'cash': STARTING_CASH, 'holdings': {}})
 
 
-def save_portfolio(portfolio):
-    with open('portfolio.json', 'w') as f:
-        json.dump(portfolio, f)
+def save_portfolio(portfolio, path='portfolio.json'):
+    with open(path, 'w') as f:
+        json.dump(normalize_portfolio(portfolio), f, indent=2)
 
 
 def fetch_price(coin='BTC'):
@@ -105,7 +121,8 @@ def coin_stats(portfolio):
     return stats
 
 
-def record_trade(portfolio, kind, coin, dollars, amount, price, fee=0.0):
+def record_trade(portfolio, kind, coin, dollars, amount, price, fee=0.0,
+                 source='market'):
     history = portfolio.setdefault('history', [])
     history.append({
         'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
@@ -115,7 +132,261 @@ def record_trade(portfolio, kind, coin, dollars, amount, price, fee=0.0):
         'amount': amount,
         'price': price,
         'fee': round(fee, 4),
+        'source': source,
     })
+
+
+# ---------- core trade execution (shared by CLI, GUI, and tests) ----------
+
+def apply_buy(portfolio, coin, dollars, price, reserved=False, source='market'):
+    """Buy `dollars` worth of `coin` at `price`. Returns (amount, fee).
+
+    With reserved=True the cash was already set aside when a limit order
+    was placed, so it is not deducted again.
+    """
+    normalize_portfolio(portfolio)
+    if dollars <= 0:
+        raise ValueError("Buy amount must be more than $0.")
+    if price <= 0:
+        raise ValueError("Price must be more than $0.")
+    if not reserved and dollars > portfolio['cash']:
+        raise ValueError(f"Not enough cash. You have ${portfolio['cash']:,.2f}.")
+    fee = dollars * FEE_RATE
+    amount = (dollars - fee) / price
+    if not reserved:
+        portfolio['cash'] -= dollars
+    portfolio['holdings'][coin] = portfolio['holdings'].get(coin, 0) + amount
+    record_trade(portfolio, 'buy', coin, dollars, amount, price, fee, source)
+    return amount, fee
+
+
+def apply_sell(portfolio, coin, dollars, price, reserved_amount=0.0,
+               source='market'):
+    """Sell `dollars` worth of `coin` at `price`. Returns (amount, fee).
+
+    reserved_amount is coin already set aside by a limit sell order; any
+    of it not needed for the sale goes back into holdings.
+    """
+    normalize_portfolio(portfolio)
+    if dollars <= 0:
+        raise ValueError("Sell amount must be more than $0.")
+    if price <= 0:
+        raise ValueError("Price must be more than $0.")
+    amount = dollars / price
+    held = portfolio['holdings'].get(coin, 0)
+    if amount > held + reserved_amount + 1e-12:
+        available = (held + reserved_amount) * price
+        raise ValueError(f"Not enough {coin}. You have ${available:,.2f} worth.")
+    fee = dollars * FEE_RATE
+    portfolio['cash'] += dollars - fee
+    portfolio['holdings'][coin] = held + reserved_amount - amount
+    record_trade(portfolio, 'sell', coin, dollars, amount, price, fee, source)
+    return amount, fee
+
+
+# ---------- limit orders ----------
+
+def pending_orders(portfolio):
+    normalize_portfolio(portfolio)
+    return [o for o in portfolio['orders'] if o.get('status') == 'pending']
+
+
+def reserved_cash(portfolio):
+    """Cash set aside by pending limit buy orders (still your money)."""
+    return sum(o['dollars'] for o in pending_orders(portfolio)
+               if o['type'] == 'buy')
+
+
+def reserved_amount(portfolio, coin):
+    """Coin set aside by pending limit sell orders (still your coin)."""
+    return sum(o.get('reserved_amount', 0.0) for o in pending_orders(portfolio)
+               if o['type'] == 'sell' and o['coin'] == coin)
+
+
+def place_limit_order(portfolio, kind, coin, dollars, limit_price):
+    """Place a limit order, reserving the cash (buy) or coin (sell).
+
+    A limit buy fills when the price is at or below the limit; a limit
+    sell fills when the price is at or above it. Reserving up front means
+    the money/coin cannot be spent twice while the order waits.
+    """
+    normalize_portfolio(portfolio)
+    if kind not in ('buy', 'sell'):
+        raise ValueError("Limit order type must be 'buy' or 'sell'.")
+    if coin not in COINS:
+        raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(COINS)}")
+    if dollars <= 0:
+        raise ValueError("Limit order amount must be more than $0.")
+    if limit_price <= 0:
+        raise ValueError("Limit price must be more than $0.")
+    order = {
+        'id': portfolio['next_order_id'],
+        'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'type': kind,
+        'coin': coin,
+        'dollars': round(dollars, 2),
+        'limit_price': limit_price,
+        'reserved_amount': 0.0,
+        'status': 'pending',
+    }
+    if kind == 'buy':
+        if dollars > portfolio['cash']:
+            raise ValueError(
+                f"Not enough cash. You have ${portfolio['cash']:,.2f} available.")
+        portfolio['cash'] -= dollars
+    else:
+        needed = dollars / limit_price
+        held = portfolio['holdings'].get(coin, 0)
+        if needed > held + 1e-12:
+            raise ValueError(
+                f"Not enough {coin}. At the limit price you need "
+                f"{needed:.8f} {coin} but hold {held:.8f}.")
+        portfolio['holdings'][coin] = held - needed
+        order['reserved_amount'] = needed
+    portfolio['next_order_id'] += 1
+    portfolio['orders'].append(order)
+    return order
+
+
+def cancel_order(portfolio, order_id):
+    """Cancel a pending limit order and return its reserved cash/coin."""
+    normalize_portfolio(portfolio)
+    for order in portfolio['orders']:
+        if order.get('id') == order_id:
+            if order.get('status') != 'pending':
+                raise ValueError(
+                    f"Order #{order_id} is already {order.get('status')}.")
+            if order['type'] == 'buy':
+                portfolio['cash'] += order['dollars']
+            else:
+                coin = order['coin']
+                portfolio['holdings'][coin] = (
+                    portfolio['holdings'].get(coin, 0)
+                    + order.get('reserved_amount', 0.0))
+            order['status'] = 'cancelled'
+            return order
+    raise ValueError(f"No limit order #{order_id}.")
+
+
+def format_order(order):
+    direction = '<=' if order['type'] == 'buy' else '>='
+    line = (f"#{order['id']}  {order['status'].upper():9}  "
+            f"LIMIT {order['type'].upper()} ${order['dollars']:,.2f} "
+            f"{order['coin']} when price {direction} "
+            f"{format_price(order['limit_price'])}  (placed {order['time']})")
+    if order.get('status') == 'filled':
+        line += f"  filled at {format_price(order['fill_price'])}"
+    return line
+
+
+def process_orders(portfolio, prices):
+    """Fill pending limit orders whose price condition is met.
+
+    `prices` maps coin -> current price. Returns a list of event strings.
+    """
+    events = []
+    for order in pending_orders(portfolio):
+        coin = order['coin']
+        if coin not in prices:
+            continue
+        price = prices[coin]
+        triggered = (price <= order['limit_price'] if order['type'] == 'buy'
+                     else price >= order['limit_price'])
+        if not triggered:
+            continue
+        if order['type'] == 'buy':
+            amount, fee = apply_buy(portfolio, coin, order['dollars'], price,
+                                    reserved=True, source='limit')
+            verb = 'Bought'
+        else:
+            amount, fee = apply_sell(
+                portfolio, coin, order['dollars'], price,
+                reserved_amount=order.get('reserved_amount', 0.0),
+                source='limit')
+            verb = 'Sold'
+        order['status'] = 'filled'
+        order['fill_price'] = price
+        order['filled_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        events.append(
+            f"Limit order #{order['id']} filled: {verb} {amount:.8f} {coin} "
+            f"for ${order['dollars']:,.2f} at {format_price(price)} "
+            f"(fee ${fee:,.2f}).")
+    return events
+
+
+# ---------- price alerts ----------
+
+def active_alerts(portfolio):
+    normalize_portfolio(portfolio)
+    return [a for a in portfolio['alerts'] if a.get('status') == 'active']
+
+
+def place_alert(portfolio, coin, direction, target_price):
+    """Alert when `coin` goes at/above or at/below `target_price`."""
+    normalize_portfolio(portfolio)
+    if coin not in COINS:
+        raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(COINS)}")
+    if direction not in ('above', 'below'):
+        raise ValueError("Alert direction must be 'above' or 'below'.")
+    if target_price <= 0:
+        raise ValueError("Alert price must be more than $0.")
+    alert = {
+        'id': portfolio['next_alert_id'],
+        'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'coin': coin,
+        'direction': direction,
+        'target_price': target_price,
+        'status': 'active',
+    }
+    portfolio['next_alert_id'] += 1
+    portfolio['alerts'].append(alert)
+    return alert
+
+
+def delete_alert(portfolio, alert_id):
+    normalize_portfolio(portfolio)
+    for alert in portfolio['alerts']:
+        if alert.get('id') == alert_id:
+            portfolio['alerts'].remove(alert)
+            return alert
+    raise ValueError(f"No price alert #{alert_id}.")
+
+
+def format_alert(alert):
+    line = (f"#{alert['id']}  {alert['status'].upper():9}  "
+            f"{alert['coin']} {alert['direction']} "
+            f"{format_price(alert['target_price'])}  (set {alert['time']})")
+    if alert.get('status') == 'triggered':
+        line += f"  triggered at {format_price(alert['trigger_price'])}"
+    return line
+
+
+def process_alerts(portfolio, prices):
+    """Trigger active alerts whose condition is met. Each fires once."""
+    events = []
+    for alert in active_alerts(portfolio):
+        coin = alert['coin']
+        if coin not in prices:
+            continue
+        price = prices[coin]
+        triggered = (price >= alert['target_price']
+                     if alert['direction'] == 'above'
+                     else price <= alert['target_price'])
+        if not triggered:
+            continue
+        alert['status'] = 'triggered'
+        alert['trigger_price'] = price
+        alert['triggered_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        events.append(
+            f"Price alert #{alert['id']}: {coin} is {alert['direction']} "
+            f"{format_price(alert['target_price'])} "
+            f"(now {format_price(price)}).")
+    return events
+
+
+def process_orders_and_alerts(portfolio, prices):
+    """Check limit orders first, then alerts. Returns event strings."""
+    return process_orders(portfolio, prices) + process_alerts(portfolio, prices)
 
 
 def parse_trade_args(args, command):
@@ -145,23 +416,99 @@ def parse_trade_args(args, command):
     return coin, dollars
 
 
+def parse_limit_args(args):
+    """Parse 'limit buy ETH 100 3000' -> (kind, coin, dollars, limit).
+
+    The coin is optional: 'limit buy 100 3000' means BTC.
+    Returns None after printing an error.
+    """
+    usage = ("Usage: python paper_trade.py limit <buy|sell> [COIN] "
+             "<dollars> <limit price>")
+    if len(args) < 3 or args[0].lower() not in ('buy', 'sell'):
+        print(usage)
+        print(f"Coins: {', '.join(COINS)}")
+        return None
+    kind = args[0].lower()
+    rest = args[1:]
+    coin = 'BTC'
+    if rest[0].upper() in COINS:
+        coin = rest[0].upper()
+        rest = rest[1:]
+    if len(rest) != 2:
+        print(usage)
+        return None
+    try:
+        dollars = float(rest[0])
+        limit_price = float(rest[1])
+    except ValueError:
+        print("Error: dollars and limit price must be numbers.")
+        return None
+    if dollars <= 0 or limit_price <= 0:
+        print("Error: dollars and limit price must be more than $0.")
+        return None
+    return kind, coin, dollars, limit_price
+
+
+def parse_alert_args(args):
+    """Parse 'alert ETH above 4000' -> (coin, direction, target price).
+
+    The coin is optional: 'alert above 100000' means BTC.
+    Returns None after printing an error.
+    """
+    usage = ("Usage: python paper_trade.py alert [COIN] "
+             "<above|below> <target price>")
+    coin = 'BTC'
+    if args and args[0].upper() in COINS:
+        coin = args[0].upper()
+        args = args[1:]
+    if len(args) != 2 or args[0].lower() not in ('above', 'below'):
+        print(usage)
+        print(f"Coins: {', '.join(COINS)}")
+        return None
+    try:
+        target_price = float(args[1])
+    except ValueError:
+        print("Error: target price must be a number.")
+        return None
+    if target_price <= 0:
+        print("Error: target price must be more than $0.")
+        return None
+    return coin, args[0].lower(), target_price
+
+
 def show_portfolio(portfolio):
+    normalize_portfolio(portfolio)
     holdings = {coin: amt for coin, amt in portfolio['holdings'].items() if amt > 0}
+    reserved_coins = {o['coin'] for o in pending_orders(portfolio)
+                      if o['type'] == 'sell'}
     prices = {}
-    if holdings:
+    needed = sorted(set(holdings) | reserved_coins)
+    if needed:
         try:
-            prices = fetch_prices(list(holdings))
+            prices = fetch_prices(needed)
         except requests.exceptions.RequestException as e:
             print(f"Error fetching prices: {e}")
             return
     print(f"Cash: ${portfolio['cash']:,.2f}")
     total = portfolio['cash']
+    cash_reserved = reserved_cash(portfolio)
+    if cash_reserved:
+        total += cash_reserved
+        print(f"Reserved in limit buy orders: ${cash_reserved:,.2f}")
     for coin in sorted(holdings):
         amount = holdings[coin]
         value = amount * prices[coin]
         total += value
-        print(f"{coin}: {amount:.8f} {coin} @ ${prices[coin]:,.2f} = ${value:,.2f}")
-    if not holdings:
+        print(f"{coin}: {amount:.8f} {coin} @ {format_price(prices[coin])} "
+              f"= ${value:,.2f}")
+    for coin in sorted(reserved_coins):
+        amount = reserved_amount(portfolio, coin)
+        if amount > 0:
+            value = amount * prices[coin]
+            total += value
+            print(f"{coin} reserved in limit sell orders: {amount:.8f} {coin} "
+                  f"@ {format_price(prices[coin])} = ${value:,.2f}")
+    if not holdings and not reserved_coins:
         print("No coins held.")
     print(f"Total value: ${total:,.2f}")
     print(f"Profit/Loss: ${total - STARTING_CASH:,.2f}")
@@ -180,14 +527,15 @@ def buy(portfolio, args):
     except requests.exceptions.RequestException as e:
         print(f"Error fetching {coin} price: {e}")
         return
-    fee = dollars * FEE_RATE
-    amount = (dollars - fee) / price
-    portfolio['cash'] -= dollars
-    portfolio['holdings'][coin] = portfolio['holdings'].get(coin, 0) + amount
-    record_trade(portfolio, 'buy', coin, dollars, amount, price, fee)
+    try:
+        amount, fee = apply_buy(portfolio, coin, dollars, price)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
     save_portfolio(portfolio)
-    print(f"Bought {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f} "
-          f"(fee ${fee:,.2f}). Cash: ${portfolio['cash']:,.2f}")
+    print(f"Bought {amount:.8f} {coin} for ${dollars:,.2f} "
+          f"at {format_price(price)} (fee ${fee:,.2f}). "
+          f"Cash: ${portfolio['cash']:,.2f}")
 
 
 def sell(portfolio, args):
@@ -200,19 +548,15 @@ def sell(portfolio, args):
     except requests.exceptions.RequestException as e:
         print(f"Error fetching {coin} price: {e}")
         return
-    held = portfolio['holdings'].get(coin, 0)
-    held_value = held * price
-    if dollars > held_value:
-        print(f"Error: not enough {coin}. You have ${held_value:,.2f} worth.")
+    try:
+        amount, fee = apply_sell(portfolio, coin, dollars, price)
+    except ValueError as e:
+        print(f"Error: {e}")
         return
-    fee = dollars * FEE_RATE
-    amount = dollars / price
-    portfolio['cash'] += dollars - fee
-    portfolio['holdings'][coin] = held - amount
-    record_trade(portfolio, 'sell', coin, dollars, amount, price, fee)
     save_portfolio(portfolio)
-    print(f"Sold {amount:.8f} {coin} for ${dollars:,.2f} at ${price:,.2f} "
-          f"(fee ${fee:,.2f}). Cash: ${portfolio['cash']:,.2f}")
+    print(f"Sold {amount:.8f} {coin} for ${dollars:,.2f} "
+          f"at {format_price(price)} (fee ${fee:,.2f}). "
+          f"Cash: ${portfolio['cash']:,.2f}")
 
 
 def show_history(portfolio):
@@ -227,7 +571,8 @@ def show_history(portfolio):
         amount = trade.get('amount', trade.get('btc', 0))
         fee = trade.get('fee', 0)
         fee_text = f"  (fee ${fee:,.2f})" if fee else ""
-        print(f"{trade['time']}  {trade['type'].upper():4}  ${trade['dollars']:,.2f}  {amount:.8f} {coin} @ ${trade['price']:,.2f}{fee_text}")
+        source_text = "  [limit]" if trade.get('source') == 'limit' else ""
+        print(f"{trade['time']}  {trade['type'].upper():4}  ${trade['dollars']:,.2f}  {amount:.8f} {coin} @ {format_price(trade['price'])}{fee_text}{source_text}")
 
 
 def build_report(portfolio, prices):
@@ -236,16 +581,22 @@ def build_report(portfolio, prices):
     For each coin: money put in (buys), money taken out (sells, after fees),
     current value of what's still held, and the net result.
     """
+    normalize_portfolio(portfolio)
     stats = coin_stats(portfolio)
     for coin, amount in portfolio['holdings'].items():
-        if amount > 0:
+        if amount > 0 or reserved_amount(portfolio, coin) > 0:
             stats.setdefault(coin, {'in': 0.0, 'out': 0.0, 'fees': 0.0})
+    for order in pending_orders(portfolio):
+        if order['type'] == 'sell':
+            stats.setdefault(order['coin'], {'in': 0.0, 'out': 0.0, 'fees': 0.0})
 
     lines = []
     total_in = total_out = total_value = total_fees = 0.0
     for coin in sorted(stats):
         entry = stats[coin]
-        held = portfolio['holdings'].get(coin, 0)
+        # Coin reserved by a pending limit sell is still owned.
+        held = (portfolio['holdings'].get(coin, 0)
+                + reserved_amount(portfolio, coin))
         value = held * prices.get(coin, 0) if held > 0 else 0.0
         net = entry['out'] + value - entry['in']
         percent = (net / entry['in'] * 100) if entry['in'] else 0.0
@@ -269,16 +620,148 @@ def build_report(portfolio, prices):
 
 
 def show_report(portfolio):
+    normalize_portfolio(portfolio)
     holdings = {coin: amt for coin, amt in portfolio['holdings'].items() if amt > 0}
+    reserved_coins = {o['coin'] for o in pending_orders(portfolio)
+                      if o['type'] == 'sell'}
+    needed = sorted(set(holdings) | reserved_coins)
     prices = {}
-    if holdings:
+    if needed:
         try:
-            prices = fetch_prices(list(holdings))
+            prices = fetch_prices(needed)
         except requests.exceptions.RequestException as e:
             print(f"Error fetching prices: {e}")
             return
     for line in build_report(portfolio, prices):
         print(line)
+
+
+def check_orders_and_alerts(portfolio, quiet=False):
+    """Fetch live prices and fill/trigger anything whose condition is met.
+
+    This is the engine: limit orders and alerts are only checked while
+    the program runs (this command, placing an order/alert, or the GUI's
+    30-second auto-refresh). There is no background daemon.
+    """
+    normalize_portfolio(portfolio)
+    coins = sorted({o['coin'] for o in pending_orders(portfolio)}
+                   | {a['coin'] for a in active_alerts(portfolio)})
+    if not coins:
+        if not quiet:
+            print("No pending limit orders or active price alerts to check.")
+        return []
+    try:
+        prices = fetch_prices(coins)
+    except requests.exceptions.RequestException as e:
+        print(f"Error fetching prices: {e}")
+        return []
+    events = process_orders_and_alerts(portfolio, prices)
+    if events:
+        save_portfolio(portfolio)
+        for event in events:
+            print(event)
+    elif not quiet:
+        summary = ', '.join(f"{coin} {format_price(prices[coin])}"
+                            for coin in coins)
+        print(f"Checked: {summary}. Nothing filled or triggered yet.")
+    return events
+
+
+def limit_command(portfolio, args):
+    parsed = parse_limit_args(args)
+    if parsed is None:
+        return
+    kind, coin, dollars, limit_price = parsed
+    try:
+        order = place_limit_order(portfolio, kind, coin, dollars, limit_price)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+    save_portfolio(portfolio)
+    print(f"Placed {format_order(order)}")
+    if kind == 'buy':
+        print(f"${dollars:,.2f} cash reserved. Available cash: "
+              f"${portfolio['cash']:,.2f}")
+    else:
+        print(f"{order['reserved_amount']:.8f} {coin} reserved.")
+    # A limit order whose condition is already met fills right away.
+    check_orders_and_alerts(portfolio, quiet=True)
+
+
+def show_orders(portfolio):
+    normalize_portfolio(portfolio)
+    if not portfolio['orders']:
+        print("No limit orders yet.")
+        return
+    for order in portfolio['orders']:
+        print(format_order(order))
+
+
+def cancel_order_command(portfolio, args):
+    if len(args) != 1:
+        print("Usage: python paper_trade.py cancel-order <id>")
+        return
+    try:
+        order_id = int(args[0])
+    except ValueError:
+        print(f"Error: '{args[0]}' is not an order id number.")
+        return
+    try:
+        order = cancel_order(portfolio, order_id)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+    save_portfolio(portfolio)
+    print(f"Cancelled {format_order(order)}")
+    if order['type'] == 'buy':
+        print(f"${order['dollars']:,.2f} returned to cash. "
+              f"Cash: ${portfolio['cash']:,.2f}")
+    else:
+        print(f"{order['reserved_amount']:.8f} {order['coin']} "
+              f"returned to holdings.")
+
+
+def alert_command(portfolio, args):
+    parsed = parse_alert_args(args)
+    if parsed is None:
+        return
+    coin, direction, target_price = parsed
+    try:
+        alert = place_alert(portfolio, coin, direction, target_price)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+    save_portfolio(portfolio)
+    print(f"Set {format_alert(alert)}")
+    # If the condition is already true, it triggers right away.
+    check_orders_and_alerts(portfolio, quiet=True)
+
+
+def show_alerts(portfolio):
+    normalize_portfolio(portfolio)
+    if not portfolio['alerts']:
+        print("No price alerts yet.")
+        return
+    for alert in portfolio['alerts']:
+        print(format_alert(alert))
+
+
+def delete_alert_command(portfolio, args):
+    if len(args) != 1:
+        print("Usage: python paper_trade.py delete-alert <id>")
+        return
+    try:
+        alert_id = int(args[0])
+    except ValueError:
+        print(f"Error: '{args[0]}' is not an alert id number.")
+        return
+    try:
+        alert = delete_alert(portfolio, alert_id)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+    save_portfolio(portfolio)
+    print(f"Deleted {format_alert(alert)}")
 
 
 def main():
@@ -298,13 +781,27 @@ def main():
         show_history(portfolio)
     elif command == 'report':
         show_report(portfolio)
+    elif command == 'limit':
+        limit_command(portfolio, args)
+    elif command == 'orders':
+        show_orders(portfolio)
+    elif command in ('cancel-order', 'cancel'):
+        cancel_order_command(portfolio, args)
+    elif command == 'alert':
+        alert_command(portfolio, args)
+    elif command == 'alerts':
+        show_alerts(portfolio)
+    elif command in ('delete-alert', 'cancel-alert'):
+        delete_alert_command(portfolio, args)
+    elif command == 'check':
+        check_orders_and_alerts(portfolio)
     elif command == 'price':
         coin = args[0].upper() if args else 'BTC'
         if coin not in COINS:
             print(f"Error: unknown coin '{coin}'. Coins: {', '.join(COINS)}")
             return
         try:
-            print(f"{coin}: ${fetch_price(coin):,.2f}")
+            print(f"{coin}: {format_price(fetch_price(coin))}")
         except requests.exceptions.RequestException as e:
             print(f"Error fetching {coin} price: {e}")
     elif command is None:
@@ -319,7 +816,10 @@ def main():
     else:
         print(f"Unknown command '{command}'.")
         print("Usage: python paper_trade.py [portfolio | buy [COIN] <dollars> | "
-              "sell [COIN] <dollars> | history | report | price [COIN]]")
+              "sell [COIN] <dollars> | history | report | price [COIN] | "
+              "limit <buy|sell> [COIN] <dollars> <limit price> | orders | "
+              "cancel-order <id> | alert [COIN] <above|below> <price> | "
+              "alerts | delete-alert <id> | check]")
         print(f"Coins: {', '.join(COINS)}")
 
 
