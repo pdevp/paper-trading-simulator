@@ -1,10 +1,15 @@
 import requests
 import json
+import re
 import sys
 from datetime import datetime
 
-# Supported coins: symbol -> (Kraken pair to request, key in Kraken's reply)
-COINS = {
+# Default coins: symbol -> (Kraken pair to request, key in Kraken's reply).
+# The user's own coin list lives in portfolio.json ('coins') and can be
+# managed with the add-coin / update-coin / remove-coin / reset-coins
+# commands or the GUI's Manage coins dialog. DEFAULT_COINS is only the
+# starting set and what reset-coins restores.
+DEFAULT_COINS = {
     'BTC': ('XBTUSD', 'XXBTZUSD'),
     'ETH': ('ETHUSD', 'XETHZUSD'),
     'SOL': ('SOLUSD', 'SOLUSD'),
@@ -21,6 +26,36 @@ COINS = {
     'UNI': ('UNIUSD', 'UNIUSD'),
 }
 
+# Backwards-compatible alias: the default set. Code that has a portfolio
+# should use get_coins(portfolio) so user-managed coins are included.
+COINS = DEFAULT_COINS
+
+
+class KrakenError(Exception):
+    """Kraken replied with an error (e.g. an unknown asset pair)."""
+
+
+def default_coins_json():
+    """The default coin set in JSON-friendly form (lists, not tuples)."""
+    return {symbol: [pair, key] for symbol, (pair, key) in DEFAULT_COINS.items()}
+
+
+def get_coins(portfolio):
+    """The user's active coins: symbol -> (Kraken pair, reply key)."""
+    normalize_portfolio(portfolio)
+    coins = {}
+    for symbol, entry in portfolio['coins'].items():
+        if (isinstance(entry, (list, tuple)) and len(entry) == 2
+                and all(isinstance(part, str) and part for part in entry)):
+            coins[symbol.upper()] = (entry[0].upper(), entry[1].upper())
+    return coins or dict(DEFAULT_COINS)
+
+
+def default_coin(coin_map):
+    """Coin assumed when the user doesn't name one (BTC if available)."""
+    return 'BTC' if 'BTC' in coin_map else next(iter(coin_map))
+
+
 STARTING_CASH = 10000
 
 # Simulated exchange fee, like Kraken's taker fee: 0.26% of each trade.
@@ -34,6 +69,8 @@ def normalize_portfolio(portfolio):
     portfolio.setdefault('history', [])
     portfolio.setdefault('orders', [])
     portfolio.setdefault('alerts', [])
+    if not portfolio.get('coins'):
+        portfolio['coins'] = default_coins_json()
     if 'next_order_id' not in portfolio:
         portfolio['next_order_id'] = max(
             (order.get('id', 0) for order in portfolio['orders']), default=0) + 1
@@ -56,30 +93,55 @@ def save_portfolio(portfolio, path='portfolio.json'):
         json.dump(normalize_portfolio(portfolio), f, indent=2)
 
 
-def fetch_price(coin='BTC'):
-    pair, key = COINS[coin]
+def _kraken_result(data):
+    """Return Kraken's 'result' dict, or raise KrakenError with its message."""
+    errors = data.get('error') or []
+    if errors:
+        raise KrakenError('; '.join(errors))
+    return data.get('result') or {}
+
+
+def resolve_coin_pair(pair):
+    """Verify a Kraken pair and discover its reply key.
+
+    Kraken's reply key sometimes differs from the pair you request
+    (request DOGEUSD, reply key XDGUSD). Asking for one pair returns one
+    result entry, so its key is the reply key. Returns (key, price).
+    """
+    pair = pair.strip().upper()
     response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pair}')
-    data = response.json()
-    price = data['result'][key]['c'][0]
-    return float(price)
+    result = _kraken_result(response.json())
+    if len(result) != 1:
+        raise KrakenError(f"Kraken returned no ticker for pair '{pair}'.")
+    key, entry = next(iter(result.items()))
+    return key, float(entry['c'][0])
 
 
-def fetch_prices(coins):
+def fetch_price(coin='BTC', coin_map=None):
+    pair, key = (coin_map or DEFAULT_COINS)[coin]
+    response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pair}')
+    result = _kraken_result(response.json())
+    return float(result[key]['c'][0])
+
+
+def fetch_prices(symbols, coin_map=None):
     """Fetch prices for several coins in one Kraken request."""
-    pairs = ','.join(COINS[coin][0] for coin in coins)
+    coin_map = coin_map or DEFAULT_COINS
+    pairs = ','.join(coin_map[coin][0] for coin in symbols)
     response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pairs}')
-    data = response.json()
-    return {coin: float(data['result'][COINS[coin][1]]['c'][0]) for coin in coins}
+    result = _kraken_result(response.json())
+    return {coin: float(result[coin_map[coin][1]]['c'][0]) for coin in symbols}
 
 
-def fetch_tickers(coins):
+def fetch_tickers(symbols, coin_map=None):
     """Prices plus 24h change (vs today's opening price) for several coins."""
-    pairs = ','.join(COINS[coin][0] for coin in coins)
+    coin_map = coin_map or DEFAULT_COINS
+    pairs = ','.join(coin_map[coin][0] for coin in symbols)
     response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pairs}')
-    data = response.json()
+    result = _kraken_result(response.json())
     tickers = {}
-    for coin in coins:
-        entry = data['result'][COINS[coin][1]]
+    for coin in symbols:
+        entry = result[coin_map[coin][1]]
         price = float(entry['c'][0])
         opening = float(entry['o'])
         change = (price - opening) / opening * 100 if opening else 0.0
@@ -96,13 +158,12 @@ def format_price(price):
     return f"${price:,.8f}".rstrip('0')
 
 
-def fetch_ohlc(coin, interval=60):
+def fetch_ohlc(coin, interval=60, coin_map=None):
     """Hourly closing prices for a coin, oldest first (about 30 days)."""
-    pair, key = COINS[coin]
+    pair, key = (coin_map or DEFAULT_COINS)[coin]
     response = requests.get(
         f'https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval}')
-    data = response.json()
-    candles = data['result'][key]
+    candles = _kraken_result(response.json())[key]
     return [float(candle[4]) for candle in candles]
 
 
@@ -213,8 +274,9 @@ def place_limit_order(portfolio, kind, coin, dollars, limit_price):
     normalize_portfolio(portfolio)
     if kind not in ('buy', 'sell'):
         raise ValueError("Limit order type must be 'buy' or 'sell'.")
-    if coin not in COINS:
-        raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(COINS)}")
+    coin_map = get_coins(portfolio)
+    if coin not in coin_map:
+        raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(coin_map)}")
     if dollars <= 0:
         raise ValueError("Limit order amount must be more than $0.")
     if limit_price <= 0:
@@ -324,8 +386,9 @@ def active_alerts(portfolio):
 def place_alert(portfolio, coin, direction, target_price):
     """Alert when `coin` goes at/above or at/below `target_price`."""
     normalize_portfolio(portfolio)
-    if coin not in COINS:
-        raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(COINS)}")
+    coin_map = get_coins(portfolio)
+    if coin not in coin_map:
+        raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(coin_map)}")
     if direction not in ('above', 'below'):
         raise ValueError("Alert direction must be 'above' or 'below'.")
     if target_price <= 0:
@@ -389,17 +452,126 @@ def process_orders_and_alerts(portfolio, prices):
     return process_orders(portfolio, prices) + process_alerts(portfolio, prices)
 
 
-def parse_trade_args(args, command):
+# ---------- coin management ----------
+
+def _clean_symbol(symbol):
+    symbol = str(symbol).strip().upper()
+    if not re.fullmatch(r'[A-Z0-9]{2,10}', symbol):
+        raise ValueError(f"'{symbol}' is not a valid coin symbol "
+                         f"(2-10 letters/numbers, e.g. PEPE).")
+    return symbol
+
+
+def _clean_pair(value, label):
+    value = str(value).strip().upper()
+    if not re.fullmatch(r'[A-Z0-9]{3,20}', value):
+        raise ValueError(f"'{value}' is not a valid Kraken {label} "
+                         f"(letters/numbers, e.g. PEPEUSD).")
+    return value
+
+
+def format_coin(symbol, pair, key):
+    return f"{symbol}: pair {pair}, reply key {key}"
+
+
+def add_coin(portfolio, symbol, pair=None, key=None):
+    """Add a coin to the user's list. Pair defaults to <SYMBOL>USD and
+    the reply key defaults to the pair; the CLI/GUI verify both against
+    Kraken (via resolve_coin_pair) before calling this."""
+    normalize_portfolio(portfolio)
+    symbol = _clean_symbol(symbol)
+    if symbol in get_coins(portfolio):
+        raise ValueError(f"{symbol} is already in your coin list. "
+                         f"Use update-coin to change its pair.")
+    pair = _clean_pair(pair or f'{symbol}USD', 'pair')
+    key = _clean_pair(key or pair, 'reply key')
+    portfolio['coins'][symbol] = [pair, key]
+    return symbol, pair, key
+
+
+def update_coin(portfolio, symbol, pair=None, key=None):
+    """Change a coin's Kraken pair and/or reply key."""
+    normalize_portfolio(portfolio)
+    symbol = _clean_symbol(symbol)
+    coins = get_coins(portfolio)
+    if symbol not in coins:
+        raise ValueError(f"{symbol} is not in your coin list. "
+                         f"Coins: {', '.join(coins)}")
+    if pair is None and key is None:
+        raise ValueError("Nothing to update: give a new pair and/or reply key.")
+    old_pair, old_key = coins[symbol]
+    pair = _clean_pair(pair, 'pair') if pair else old_pair
+    key = _clean_pair(key, 'reply key') if key else old_key
+    portfolio['coins'][symbol] = [pair, key]
+    return symbol, pair, key
+
+
+def coin_in_use(portfolio, symbol):
+    """Reasons a coin cannot be removed right now (empty list = safe)."""
+    normalize_portfolio(portfolio)
+    reasons = []
+    if portfolio['holdings'].get(symbol, 0) > 0:
+        reasons.append(f"you hold {portfolio['holdings'][symbol]:.8f} {symbol}")
+    if reserved_amount(portfolio, symbol) > 0:
+        reasons.append(f"{symbol} is reserved by a pending limit sell")
+    if any(o['coin'] == symbol for o in pending_orders(portfolio)):
+        reasons.append(f"a pending limit order uses {symbol}")
+    if any(a['coin'] == symbol for a in active_alerts(portfolio)):
+        reasons.append(f"an active price alert uses {symbol}")
+    return reasons
+
+
+def remove_coin(portfolio, symbol):
+    """Remove a coin from the user's list.
+
+    Blocked while the coin is held, reserved, or referenced by a pending
+    order or active alert — sell/cancel/delete those first. Past trades
+    in history are kept either way.
+    """
+    normalize_portfolio(portfolio)
+    symbol = _clean_symbol(symbol)
+    coins = get_coins(portfolio)
+    if symbol not in coins:
+        raise ValueError(f"{symbol} is not in your coin list. "
+                         f"Coins: {', '.join(coins)}")
+    if len(coins) == 1:
+        raise ValueError("Cannot remove your last coin. Add another coin first.")
+    reasons = coin_in_use(portfolio, symbol)
+    if reasons:
+        raise ValueError(f"Cannot remove {symbol}: " + '; '.join(reasons) + '.')
+    pair, key = coins[symbol]
+    del portfolio['coins'][symbol]
+    return symbol, pair, key
+
+
+def reset_coins(portfolio):
+    """Restore the default coin set.
+
+    Blocked if a coin that would disappear is still held or in use.
+    """
+    normalize_portfolio(portfolio)
+    blockers = [symbol for symbol in get_coins(portfolio)
+                if symbol not in DEFAULT_COINS and coin_in_use(portfolio, symbol)]
+    if blockers:
+        raise ValueError("Cannot reset coins: " + ', '.join(blockers)
+                         + " would be removed but are still held or in use. "
+                         "Sell/cancel/delete those first.")
+    portfolio['coins'] = default_coins_json()
+    return get_coins(portfolio)
+
+
+def parse_trade_args(args, command, coin_map=None):
+    coin_map = coin_map or DEFAULT_COINS
     """Accept 'buy 100' (BTC, old style) or 'buy ETH 100' (new style).
 
     Returns (coin, dollars) or None after printing an error.
     """
     if not args:
         print(f"Usage: python paper_trade.py {command} [COIN] <dollars>")
-        print(f"Coins: {', '.join(COINS)}")
+        print(f"Coins: {', '.join(coin_map)}")
         return None
-    coin = 'BTC'
-    if args[0].upper() in COINS:
+    coin = default_coin(coin_map)
+    if args[0].upper() in coin_map:
         coin = args[0].upper()
         args = args[1:]
         if not args:
@@ -408,7 +580,7 @@ def parse_trade_args(args, command):
     try:
         dollars = float(args[0])
     except ValueError:
-        print(f"Error: '{args[0]}' is not a coin ({', '.join(COINS)}) or a number of dollars.")
+        print(f"Error: '{args[0]}' is not a coin ({', '.join(coin_map)}) or a number of dollars.")
         return None
     if dollars <= 0:
         print(f"Error: {command} amount must be more than $0.")
@@ -416,7 +588,8 @@ def parse_trade_args(args, command):
     return coin, dollars
 
 
-def parse_limit_args(args):
+def parse_limit_args(args, coin_map=None):
+    coin_map = coin_map or DEFAULT_COINS
     """Parse 'limit buy ETH 100 3000' -> (kind, coin, dollars, limit).
 
     The coin is optional: 'limit buy 100 3000' means BTC.
@@ -426,12 +599,12 @@ def parse_limit_args(args):
              "<dollars> <limit price>")
     if len(args) < 3 or args[0].lower() not in ('buy', 'sell'):
         print(usage)
-        print(f"Coins: {', '.join(COINS)}")
+        print(f"Coins: {', '.join(coin_map)}")
         return None
     kind = args[0].lower()
     rest = args[1:]
-    coin = 'BTC'
-    if rest[0].upper() in COINS:
+    coin = default_coin(coin_map)
+    if rest[0].upper() in coin_map:
         coin = rest[0].upper()
         rest = rest[1:]
     if len(rest) != 2:
@@ -449,7 +622,8 @@ def parse_limit_args(args):
     return kind, coin, dollars, limit_price
 
 
-def parse_alert_args(args):
+def parse_alert_args(args, coin_map=None):
+    coin_map = coin_map or DEFAULT_COINS
     """Parse 'alert ETH above 4000' -> (coin, direction, target price).
 
     The coin is optional: 'alert above 100000' means BTC.
@@ -457,13 +631,13 @@ def parse_alert_args(args):
     """
     usage = ("Usage: python paper_trade.py alert [COIN] "
              "<above|below> <target price>")
-    coin = 'BTC'
-    if args and args[0].upper() in COINS:
+    coin = default_coin(coin_map)
+    if args and args[0].upper() in coin_map:
         coin = args[0].upper()
         args = args[1:]
     if len(args) != 2 or args[0].lower() not in ('above', 'below'):
         print(usage)
-        print(f"Coins: {', '.join(COINS)}")
+        print(f"Coins: {', '.join(coin_map)}")
         return None
     try:
         target_price = float(args[1])
@@ -485,8 +659,8 @@ def show_portfolio(portfolio):
     needed = sorted(set(holdings) | reserved_coins)
     if needed:
         try:
-            prices = fetch_prices(needed)
-        except requests.exceptions.RequestException as e:
+            prices = fetch_prices(needed, get_coins(portfolio))
+        except (requests.exceptions.RequestException, KrakenError) as e:
             print(f"Error fetching prices: {e}")
             return
     print(f"Cash: ${portfolio['cash']:,.2f}")
@@ -515,7 +689,7 @@ def show_portfolio(portfolio):
 
 
 def buy(portfolio, args):
-    parsed = parse_trade_args(args, 'buy')
+    parsed = parse_trade_args(args, 'buy', get_coins(portfolio))
     if parsed is None:
         return
     coin, dollars = parsed
@@ -523,8 +697,8 @@ def buy(portfolio, args):
         print(f"Error: not enough cash. You have ${portfolio['cash']:,.2f}.")
         return
     try:
-        price = fetch_price(coin)
-    except requests.exceptions.RequestException as e:
+        price = fetch_price(coin, get_coins(portfolio))
+    except (requests.exceptions.RequestException, KrakenError) as e:
         print(f"Error fetching {coin} price: {e}")
         return
     try:
@@ -539,13 +713,13 @@ def buy(portfolio, args):
 
 
 def sell(portfolio, args):
-    parsed = parse_trade_args(args, 'sell')
+    parsed = parse_trade_args(args, 'sell', get_coins(portfolio))
     if parsed is None:
         return
     coin, dollars = parsed
     try:
-        price = fetch_price(coin)
-    except requests.exceptions.RequestException as e:
+        price = fetch_price(coin, get_coins(portfolio))
+    except (requests.exceptions.RequestException, KrakenError) as e:
         print(f"Error fetching {coin} price: {e}")
         return
     try:
@@ -628,8 +802,8 @@ def show_report(portfolio):
     prices = {}
     if needed:
         try:
-            prices = fetch_prices(needed)
-        except requests.exceptions.RequestException as e:
+            prices = fetch_prices(needed, get_coins(portfolio))
+        except (requests.exceptions.RequestException, KrakenError) as e:
             print(f"Error fetching prices: {e}")
             return
     for line in build_report(portfolio, prices):
@@ -651,8 +825,8 @@ def check_orders_and_alerts(portfolio, quiet=False):
             print("No pending limit orders or active price alerts to check.")
         return []
     try:
-        prices = fetch_prices(coins)
-    except requests.exceptions.RequestException as e:
+        prices = fetch_prices(coins, get_coins(portfolio))
+    except (requests.exceptions.RequestException, KrakenError) as e:
         print(f"Error fetching prices: {e}")
         return []
     events = process_orders_and_alerts(portfolio, prices)
@@ -668,7 +842,7 @@ def check_orders_and_alerts(portfolio, quiet=False):
 
 
 def limit_command(portfolio, args):
-    parsed = parse_limit_args(args)
+    parsed = parse_limit_args(args, get_coins(portfolio))
     if parsed is None:
         return
     kind, coin, dollars, limit_price = parsed
@@ -722,7 +896,7 @@ def cancel_order_command(portfolio, args):
 
 
 def alert_command(portfolio, args):
-    parsed = parse_alert_args(args)
+    parsed = parse_alert_args(args, get_coins(portfolio))
     if parsed is None:
         return
     coin, direction, target_price = parsed
@@ -764,6 +938,89 @@ def delete_alert_command(portfolio, args):
     print(f"Deleted {format_alert(alert)}")
 
 
+def show_coins(portfolio):
+    coin_map = get_coins(portfolio)
+    print(f"Your coins ({len(coin_map)}):")
+    for symbol, (pair, key) in coin_map.items():
+        held = portfolio['holdings'].get(symbol, 0)
+        held_text = f"  (holding {held:.8f})" if held > 0 else ""
+        print(f"  {format_coin(symbol, pair, key)}{held_text}")
+
+
+def add_coin_command(portfolio, args):
+    if len(args) not in (1, 2):
+        print("Usage: python paper_trade.py add-coin <SYMBOL> [KRAKEN_PAIR]")
+        print("Example: python paper_trade.py add-coin PEPE")
+        print("The pair defaults to <SYMBOL>USD and is verified with Kraken;")
+        print("give the pair explicitly if Kraken names it differently "
+              "(e.g. add-coin BTC XBTUSD).")
+        return
+    symbol = args[0].strip().upper()
+    pair = args[1].strip().upper() if len(args) == 2 else f'{symbol}USD'
+    if symbol in get_coins(portfolio):
+        print(f"Error: {symbol} is already in your coin list. "
+              f"Use update-coin to change its pair.")
+        return
+    try:
+        key, price = resolve_coin_pair(pair)
+        symbol, pair, key = add_coin(portfolio, symbol, pair, key)
+    except (requests.exceptions.RequestException, KrakenError, ValueError) as e:
+        print(f"Error: could not add {symbol} with pair {pair}: {e}")
+        print("Check the symbol/pair on Kraken, then try "
+              "add-coin <SYMBOL> <KRAKEN_PAIR>.")
+        return
+    save_portfolio(portfolio)
+    print(f"Added {format_coin(symbol, pair, key)}")
+    print(f"{symbol} live price: {format_price(price)}. "
+          f"It now appears in prices, the GUI dropdown, and the chart.")
+
+
+def update_coin_command(portfolio, args):
+    if len(args) != 2:
+        print("Usage: python paper_trade.py update-coin <SYMBOL> <KRAKEN_PAIR>")
+        print("Example: python paper_trade.py update-coin DOGE DOGEUSD")
+        return
+    symbol, pair = args[0].strip().upper(), args[1].strip().upper()
+    if symbol not in get_coins(portfolio):
+        print(f"Error: {symbol} is not in your coin list. "
+              f"Coins: {', '.join(get_coins(portfolio))}")
+        return
+    try:
+        key, price = resolve_coin_pair(pair)
+        symbol, pair, key = update_coin(portfolio, symbol, pair, key)
+    except (requests.exceptions.RequestException, KrakenError, ValueError) as e:
+        print(f"Error: could not update {symbol} to pair {pair}: {e}")
+        return
+    save_portfolio(portfolio)
+    print(f"Updated {format_coin(symbol, pair, key)}")
+    print(f"{symbol} live price: {format_price(price)}.")
+
+
+def remove_coin_command(portfolio, args):
+    if len(args) != 1:
+        print("Usage: python paper_trade.py remove-coin <SYMBOL>")
+        return
+    try:
+        symbol, pair, key = remove_coin(portfolio, args[0])
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+    save_portfolio(portfolio)
+    print(f"Removed {format_coin(symbol, pair, key)} from your coin list.")
+    print("Past trades stay in history. Add it back any time with add-coin.")
+
+
+def reset_coins_command(portfolio):
+    try:
+        coin_map = reset_coins(portfolio)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+    save_portfolio(portfolio)
+    print(f"Coin list reset to the {len(coin_map)} defaults: "
+          f"{', '.join(coin_map)}")
+
+
 def main():
     portfolio = load_portfolio()
     save_portfolio(portfolio)
@@ -795,23 +1052,35 @@ def main():
         delete_alert_command(portfolio, args)
     elif command == 'check':
         check_orders_and_alerts(portfolio)
+    elif command == 'coins':
+        show_coins(portfolio)
+    elif command == 'add-coin':
+        add_coin_command(portfolio, args)
+    elif command == 'update-coin':
+        update_coin_command(portfolio, args)
+    elif command in ('remove-coin', 'delete-coin'):
+        remove_coin_command(portfolio, args)
+    elif command == 'reset-coins':
+        reset_coins_command(portfolio)
     elif command == 'price':
-        coin = args[0].upper() if args else 'BTC'
-        if coin not in COINS:
-            print(f"Error: unknown coin '{coin}'. Coins: {', '.join(COINS)}")
+        coin_map = get_coins(portfolio)
+        coin = args[0].upper() if args else default_coin(coin_map)
+        if coin not in coin_map:
+            print(f"Error: unknown coin '{coin}'. Coins: {', '.join(coin_map)}")
             return
         try:
-            print(f"{coin}: {format_price(fetch_price(coin))}")
-        except requests.exceptions.RequestException as e:
+            print(f"{coin}: {format_price(fetch_price(coin, coin_map))}")
+        except (requests.exceptions.RequestException, KrakenError) as e:
             print(f"Error fetching {coin} price: {e}")
     elif command is None:
+        coin_map = get_coins(portfolio)
         try:
-            tickers = fetch_tickers(list(COINS))
-            for coin in COINS:
+            tickers = fetch_tickers(list(coin_map), coin_map)
+            for coin in coin_map:
                 t = tickers[coin]
                 arrow = '▲' if t['change_pct'] >= 0 else '▼'
                 print(f"{coin}: {format_price(t['price'])}  {arrow} {t['change_pct']:+.2f}% (24h)")
-        except requests.exceptions.RequestException as e:
+        except (requests.exceptions.RequestException, KrakenError) as e:
             print(f"Error fetching prices: {e}")
     else:
         print(f"Unknown command '{command}'.")
@@ -819,8 +1088,10 @@ def main():
               "sell [COIN] <dollars> | history | report | price [COIN] | "
               "limit <buy|sell> [COIN] <dollars> <limit price> | orders | "
               "cancel-order <id> | alert [COIN] <above|below> <price> | "
-              "alerts | delete-alert <id> | check]")
-        print(f"Coins: {', '.join(COINS)}")
+              "alerts | delete-alert <id> | check | coins | "
+              "add-coin <SYMBOL> [PAIR] | update-coin <SYMBOL> <PAIR> | "
+              "remove-coin <SYMBOL> | reset-coins]")
+        print(f"Coins: {', '.join(get_coins(portfolio))}")
 
 
 if __name__ == '__main__':

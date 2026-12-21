@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import paper_trade as pt
 
@@ -201,6 +202,125 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(pt.parse_alert_args(['below', '40000']),
                          ('BTC', 'below', 40000.0))
         self.assertIsNone(pt.parse_alert_args(['ETH', 'near', '4000']))
+
+
+class TestCoinManagement(unittest.TestCase):
+    def test_old_portfolio_gets_default_coins(self):
+        portfolio = pt.normalize_portfolio({'cash': 9950, 'holdings': {}})
+        self.assertEqual(len(pt.get_coins(portfolio)), 14)
+        self.assertEqual(pt.get_coins(portfolio)['BTC'], ('XBTUSD', 'XXBTZUSD'))
+
+    def test_add_coin_defaults_pair_and_key(self):
+        portfolio = fresh_portfolio()
+        symbol, pair, key = pt.add_coin(portfolio, 'pepe')
+        self.assertEqual((symbol, pair, key), ('PEPE', 'PEPEUSD', 'PEPEUSD'))
+        self.assertIn('PEPE', pt.get_coins(portfolio))
+
+    def test_add_existing_coin_fails(self):
+        portfolio = fresh_portfolio()
+        with self.assertRaises(ValueError):
+            pt.add_coin(portfolio, 'ETH')
+
+    def test_add_invalid_symbol_fails(self):
+        portfolio = fresh_portfolio()
+        with self.assertRaises(ValueError):
+            pt.add_coin(portfolio, 'not a coin!')
+
+    def test_update_coin_pair_and_key(self):
+        portfolio = fresh_portfolio()
+        pt.update_coin(portfolio, 'DOGE', 'DOGEUSD', 'XDGUSD')
+        self.assertEqual(pt.get_coins(portfolio)['DOGE'], ('DOGEUSD', 'XDGUSD'))
+        with self.assertRaises(ValueError):
+            pt.update_coin(portfolio, 'PEPE', 'PEPEUSD', 'PEPEUSD')
+
+    def test_remove_coin(self):
+        portfolio = fresh_portfolio()
+        pt.add_coin(portfolio, 'PEPE')
+        pt.remove_coin(portfolio, 'PEPE')
+        self.assertNotIn('PEPE', pt.get_coins(portfolio))
+
+    def test_cannot_remove_held_coin(self):
+        portfolio = fresh_portfolio()
+        portfolio['holdings']['ETH'] = 0.5
+        with self.assertRaises(ValueError):
+            pt.remove_coin(portfolio, 'ETH')
+        self.assertIn('ETH', pt.get_coins(portfolio))
+
+    def test_cannot_remove_coin_with_pending_order_or_alert(self):
+        portfolio = fresh_portfolio()
+        pt.add_coin(portfolio, 'PEPE')
+        pt.place_alert(portfolio, 'PEPE', 'above', 1)
+        with self.assertRaises(ValueError):
+            pt.remove_coin(portfolio, 'PEPE')
+
+        portfolio = fresh_portfolio()
+        pt.add_coin(portfolio, 'PEPE')
+        pt.place_limit_order(portfolio, 'buy', 'PEPE', 25, 0.000001)
+        with self.assertRaises(ValueError):
+            pt.remove_coin(portfolio, 'PEPE')
+
+    def test_cannot_remove_last_coin(self):
+        portfolio = fresh_portfolio()
+        portfolio['coins'] = {'BTC': ['XBTUSD', 'XXBTZUSD']}
+        with self.assertRaises(ValueError):
+            pt.remove_coin(portfolio, 'BTC')
+
+    def test_reset_coins_restores_defaults(self):
+        portfolio = fresh_portfolio()
+        pt.add_coin(portfolio, 'PEPE')
+        pt.remove_coin(portfolio, 'UNI')
+        coin_map = pt.reset_coins(portfolio)
+        self.assertEqual(len(coin_map), 14)
+        self.assertIn('UNI', coin_map)
+        self.assertNotIn('PEPE', coin_map)
+
+    def test_reset_blocked_when_custom_coin_held(self):
+        portfolio = fresh_portfolio()
+        pt.add_coin(portfolio, 'PEPE')
+        portfolio['holdings']['PEPE'] = 1000
+        with self.assertRaises(ValueError):
+            pt.reset_coins(portfolio)
+        self.assertIn('PEPE', pt.get_coins(portfolio))
+
+    def test_custom_coin_is_tradeable_and_parseable(self):
+        portfolio = fresh_portfolio()
+        pt.add_coin(portfolio, 'PEPE')
+        coin_map = pt.get_coins(portfolio)
+        self.assertEqual(pt.parse_trade_args(['PEPE', '25'], 'buy', coin_map),
+                         ('PEPE', 25.0))
+        amount, _fee = pt.apply_buy(portfolio, 'PEPE', 25, 0.00001)
+        self.assertGreater(amount, 0)
+        self.assertGreater(portfolio['holdings']['PEPE'], 0)
+
+    def test_resolve_coin_pair_discovers_reply_key(self):
+        fake = Mock()
+        fake.json.return_value = {
+            'error': [],
+            'result': {'XDGUSD': {'c': ['0.1234', '1']}},
+        }
+        with patch.object(pt.requests, 'get', return_value=fake):
+            key, price = pt.resolve_coin_pair('DOGEUSD')
+        self.assertEqual(key, 'XDGUSD')
+        self.assertAlmostEqual(price, 0.1234)
+
+    def test_resolve_coin_pair_unknown_pair_raises(self):
+        fake = Mock()
+        fake.json.return_value = {'error': ['EQuery:Unknown asset pair'],
+                                  'result': {}}
+        with patch.object(pt.requests, 'get', return_value=fake):
+            with self.assertRaises(pt.KrakenError):
+                pt.resolve_coin_pair('NOPEUSD')
+
+    def test_coins_survive_save_and_load(self):
+        portfolio = fresh_portfolio()
+        pt.add_coin(portfolio, 'PEPE')
+        pt.remove_coin(portfolio, 'UNI')
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'portfolio.json')
+            pt.save_portfolio(portfolio, path)
+            loaded = pt.load_portfolio(path)
+        self.assertIn('PEPE', pt.get_coins(loaded))
+        self.assertNotIn('UNI', pt.get_coins(loaded))
 
 
 if __name__ == '__main__':

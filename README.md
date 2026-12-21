@@ -5,8 +5,10 @@ It fetches live prices from Kraken's public API — no account or API key
 needed — and tracks a virtual portfolio starting with $10,000 in cash.
 No real money or real trades are involved.
 
-Supported coins (14): BTC, ETH, SOL, ADA, XRP, DOGE, LTC, SHIB, DOT,
-LINK, AVAX, NEAR, ATOM, and UNI.
+Default coins (14): BTC, ETH, SOL, ADA, XRP, DOGE, LTC, SHIB, DOT,
+LINK, AVAX, NEAR, ATOM, and UNI. The coin list is yours to manage —
+add, update, or remove coins from the command line or the GUI, and any
+coin Kraken lists against USD can be traded, charted, and alerted on.
 
 ## Requirements
 
@@ -46,6 +48,12 @@ cd paper-trading-simulator
 | `python paper_trade.py alerts` | List price alerts and their status |
 | `python paper_trade.py delete-alert 1` | Delete price alert #1 |
 | `python paper_trade.py check` | Check pending limit orders and alerts against live prices now |
+| `python paper_trade.py coins` | List your coins with their Kraken pair and reply key |
+| `python paper_trade.py add-coin PEPE` | Add a coin (pair defaults to `PEPEUSD`, verified with Kraken) |
+| `python paper_trade.py add-coin BTC XBTUSD` | Add a coin with an explicit Kraken pair |
+| `python paper_trade.py update-coin DOGE DOGEUSD` | Change a coin's Kraken pair (reply key re-discovered) |
+| `python paper_trade.py remove-coin PEPE` | Remove a coin from your list |
+| `python paper_trade.py reset-coins` | Restore the 14 default coins |
 
 Amounts are in dollars. Buys are limited by the cash available, and sells
 by the value of the coin held. The coin is optional in most commands and
@@ -69,6 +77,24 @@ condition is already true when placed fills/triggers right away. Each
 alert fires once, then stays in the list marked as triggered until you
 delete it.
 
+### Managing coins
+
+Your coin list is stored in `portfolio.json`, so it is personal to your
+machine and shared by the CLI and GUI. `add-coin PEPE` assumes the Kraken
+pair `PEPEUSD`, verifies it against Kraken's live ticker, and discovers
+the reply key automatically (Kraken sometimes answers under a different
+name — request `DOGEUSD`, reply key `XDGUSD`). If Kraken names a pair
+differently, pass it explicitly: `add-coin BTC XBTUSD`. A coin that
+fails verification is not saved. `update-coin` changes a coin's pair the
+same verified way.
+
+Removing a coin is blocked while you hold it, while it is reserved by a
+limit sell, or while a pending order or active alert references it —
+sell, cancel, or delete those first. Past trades stay in your history
+either way, and `reset-coins` restores the 14 defaults (also blocked if
+a custom coin you hold would disappear). The GUI's **Coins** tab (or the
+**Manage coins** button) does all of this in the main window.
+
 Every trade charges a simulated 0.26% fee, like Kraken's taker fee: on a
 buy the fee comes out before the coin is credited, and on a sell it is
 deducted from the cash received. So a fresh buy starts about 0.26% down —
@@ -90,12 +116,16 @@ A dark-themed Tkinter window with:
 - A holdings table — one row per coin with amount, live price, 24-hour
   change, value, and per-coin profit/loss; click a row to select that coin
 - A trade panel with a coin dropdown, live price, amount box, Buy/Sell
-  buttons, and quick-amount buttons ($25 / $100 / $500 / $1000)
+  buttons, quick-amount buttons ($25 / $100 / $500 / $1000), and a
+  Manage coins button opening the Coins tab
 - A target-price box with Limit Buy / Limit Sell and Alert Above /
   Alert Below buttons (limit orders use the amount box too)
 - A price chart for the selected coin, drawn from Kraken's hourly candles,
   with 24H / 7D / 30D range buttons and high, low, and percent change
-- History, Report, Orders, and Alerts tabs with a scrollbar;
+- History, Report, Orders, Alerts, and Coins tabs with a scrollbar;
+  the Coins tab lists your coins with a symbol/pair form and
+  Add / Update / Remove / Reset buttons — click a coin
+  in the list to fill the form;
   double-click a pending order to cancel it or an alert to delete it
 - Automatic price refresh every 30 seconds (plus a "Refresh now" button),
   which also checks limit orders and price alerts and announces fills
@@ -108,10 +138,17 @@ one appears in the other's history.
 
 Portfolio state lives in a local `portfolio.json` file, created on first
 run with $10,000 cash and no holdings. Every buy and sell is recorded in
-its `history` list, including the fee, and pending limit orders and price
-alerts live in its `orders` and `alerts` lists. The file is listed in
-`.gitignore`, so your portfolio stays on your own machine and is never
-committed.
+its `history` list, including the fee; pending limit orders and price
+alerts live in its `orders` and `alerts` lists; and your managed coin
+list lives in its `coins` table. The file is listed in `.gitignore`, so
+your portfolio stays on your own machine and is never committed.
+
+Prices come from Kraken's public ticker endpoint; the chart uses its
+public OHLC endpoint (hourly candles). Each coin entry is
+`symbol: [pair to request, key in Kraken's reply]` — the defaults live
+in `DEFAULT_COINS` at the top of `paper_trade.py`, and a coin you add
+appears in the CLI, the GUI dropdown, the chart, and the report
+automatically.
 
 ## Tests
 
@@ -120,12 +157,7 @@ python -m unittest test_paper_trade -v
 ```
 
 The tests cover trade fees, limit-order reservation/fill/cancel, price
-alerts, the report math, and old portfolio files. They pass prices in
-directly, so they need no network and never touch your real
-`portfolio.json`.
-
-Prices come from Kraken's public ticker endpoint; the chart uses its
-public OHLC endpoint (hourly candles). The supported coins live in the
-`COINS` table at the top of `paper_trade.py` — adding a coin is one new
-line, `symbol: (pair to request, key in Kraken's reply)`, and it then
-appears in the CLI, the GUI dropdown, and the report automatically.
+alerts, coin management (add/update/remove/reset and its safeguards),
+the report math, and old portfolio files. They pass prices in directly
+or mock Kraken's replies, so they need no network and never touch your
+real `portfolio.json`.

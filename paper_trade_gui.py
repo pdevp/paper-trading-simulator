@@ -3,13 +3,15 @@ from tkinter import ttk
 
 import requests
 
-from paper_trade import (COINS, STARTING_CASH, apply_buy, apply_sell,
-                         build_report, cancel_order, coin_stats, delete_alert,
-                         fetch_ohlc, fetch_price, fetch_tickers, format_alert,
-                         format_order, format_price, load_portfolio,
-                         place_alert, place_limit_order,
-                         process_orders_and_alerts, reserved_amount,
-                         reserved_cash, save_portfolio)
+from paper_trade import (KrakenError, STARTING_CASH, add_coin, apply_buy,
+                         apply_sell, build_report, cancel_order, coin_stats,
+                         default_coin, delete_alert, fetch_ohlc, fetch_price,
+                         fetch_tickers, format_alert, format_coin, format_order,
+                         format_price, get_coins, load_portfolio, place_alert,
+                         place_limit_order, process_orders_and_alerts,
+                         remove_coin, reserved_amount, reserved_cash,
+                         reset_coins, resolve_coin_pair, save_portfolio,
+                         update_coin)
 
 # Dark theme palette
 BG = "#1e1e2e"
@@ -27,7 +29,8 @@ class PaperTradeApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Paper Trading Simulator")
-        self.root.geometry("760x960")
+        self.root.geometry("1180x780")
+        self.root.minsize(980, 700)
         self.root.configure(bg=BG)
         self.prices = {}
         self.tickers = {}
@@ -44,104 +47,167 @@ class PaperTradeApp:
                         font=("Segoe UI", 10, "bold"))
         style.map('Treeview', background=[('selected', ACCENT)])
 
-        # --- Header: total value + profit/loss ---
-        header = tk.Frame(root, bg=BG)
-        header.pack(fill='x', padx=16, pady=(14, 4))
-        tk.Label(header, text="Portfolio value", bg=BG, fg=MUTED,
-                 font=("Segoe UI", 10)).pack(anchor='w')
-        self.total_label = tk.Label(header, text="$-", bg=BG, fg=FG,
-                                    font=("Segoe UI", 26, "bold"))
-        self.total_label.pack(anchor='w')
-        self.pl_label = tk.Label(header, text="", bg=BG, fg=MUTED,
-                                 font=("Segoe UI", 12))
-        self.pl_label.pack(anchor='w')
-        self.cash_label = tk.Label(header, text="", bg=BG, fg=MUTED,
-                                   font=("Segoe UI", 11))
-        self.cash_label.pack(anchor='w', pady=(2, 0))
+        # Layout: header bar on top, then two columns -- holdings and
+        # the trade panel on the left, chart and tabbed list on the
+        # right -- with a status bar along the bottom. Everything is
+        # visible at once; the list and chart absorb extra space when
+        # the window is resized.
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(1, weight=1)
 
-        # --- Holdings table ---
-        tk.Label(root, text="Holdings", bg=BG, fg=FG,
-                 font=("Segoe UI", 12, "bold")).pack(anchor='w', padx=16, pady=(12, 4))
+        # --- Header: portfolio value + P/L left, cash + actions right ---
+        header = tk.Frame(root, bg=BG)
+        header.grid(row=0, column=0, sticky='ew', padx=16, pady=(12, 8))
+        header_left = tk.Frame(header, bg=BG)
+        header_left.pack(side='left')
+        tk.Label(header_left, text="Portfolio value", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 10)).pack(anchor='w')
+        value_row = tk.Frame(header_left, bg=BG)
+        value_row.pack(anchor='w')
+        self.total_label = tk.Label(value_row, text="$-", bg=BG, fg=FG,
+                                    font=("Segoe UI", 26, "bold"))
+        self.total_label.pack(side='left')
+        self.pl_label = tk.Label(value_row, text="", bg=BG, fg=MUTED,
+                                 font=("Segoe UI", 12))
+        self.pl_label.pack(side='left', padx=(12, 0), pady=(10, 0))
+        header_right = tk.Frame(header, bg=BG)
+        header_right.pack(side='right')
+        self.cash_label = tk.Label(header_right, text="", bg=BG, fg=MUTED,
+                                   font=("Segoe UI", 11))
+        self.cash_label.pack(anchor='e')
+        header_actions = tk.Frame(header_right, bg=BG)
+        header_actions.pack(anchor='e', pady=(6, 0))
+        tk.Button(header_actions, text="Refresh now", relief='flat', bg=PANEL,
+                  fg=FG, font=("Segoe UI", 10),
+                  command=self.refresh).pack(side='left', padx=(0, 6))
+        tk.Button(header_actions, text="Manage coins", bg=ACCENT, fg=FG,
+                  relief='flat', font=("Segoe UI", 10, "bold"),
+                  command=lambda: self.set_view('coins')).pack(side='left')
+
+        # --- Two-column main area ---
+        main = tk.Frame(root, bg=BG)
+        main.grid(row=1, column=0, sticky='nsew', padx=16)
+        main.grid_columnconfigure(0, weight=5)
+        main.grid_columnconfigure(1, weight=6)
+        main.grid_rowconfigure(0, weight=1)
+        left = tk.Frame(main, bg=BG)
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
+        right = tk.Frame(main, bg=BG)
+        right.grid(row=0, column=1, sticky='nsew', padx=(8, 0))
+
+        # --- Left: holdings table ---
+        tk.Label(left, text="Holdings", bg=BG, fg=FG,
+                 font=("Segoe UI", 12, "bold")).pack(anchor='w', pady=(0, 4))
         columns = ('coin', 'amount', 'price', 'change', 'value', 'pl')
-        self.table = ttk.Treeview(root, columns=columns, show='headings', height=5)
+        self.table = ttk.Treeview(left, columns=columns, show='headings',
+                                  height=6)
         self.table.tag_configure('up', foreground=GREEN)
         self.table.tag_configure('down', foreground=RED)
-        for col, title, width in [('coin', 'Coin', 70), ('amount', 'Amount', 150),
-                                  ('price', 'Price', 110), ('change', '24h', 90),
-                                  ('value', 'Value', 110), ('pl', 'P/L', 110)]:
+        for col, title, width in [('coin', 'Coin', 62), ('amount', 'Amount', 132),
+                                  ('price', 'Price', 104), ('change', '24h', 76),
+                                  ('value', 'Value', 96), ('pl', 'P/L', 96)]:
             self.table.heading(col, text=title)
-            self.table.column(col, width=width, anchor='e' if col != 'coin' else 'w')
-        self.table.pack(fill='x', padx=16)
+            self.table.column(col, width=width, minwidth=width,
+                              anchor='e' if col != 'coin' else 'w')
+        self.table.pack(fill='x')
         self.table.bind('<<TreeviewSelect>>', self.on_table_select)
 
-        # --- Trade panel ---
-        trade = tk.Frame(root, bg=PANEL)
-        trade.pack(fill='x', padx=16, pady=14)
+        # --- Left: trade panel ---
+        tk.Label(left, text="Trade", bg=BG, fg=FG,
+                 font=("Segoe UI", 12, "bold")).pack(anchor='w', pady=(14, 4))
+        trade = tk.Frame(left, bg=PANEL)
+        trade.pack(fill='x')
         inner = tk.Frame(trade, bg=PANEL)
-        inner.pack(pady=10)
-        self.coin_var = tk.StringVar(value='BTC')
-        coin_menu = tk.OptionMenu(inner, self.coin_var, *COINS,
-                                  command=lambda _c: (self.show_selected_price(), self.draw_chart()))
-        coin_menu.config(bg=BG, fg=FG, activebackground=ACCENT,
-                         font=("Segoe UI", 11), highlightthickness=0)
-        coin_menu.grid(row=0, column=0, padx=4)
+        inner.pack(fill='x', padx=12, pady=12)
+        inner.grid_columnconfigure(1, weight=1)
+        self.coin_map = get_coins(load_portfolio())
+        self.coin_var = tk.StringVar(value=default_coin(self.coin_map))
+        self.coin_menu = tk.OptionMenu(inner, self.coin_var, *self.coin_map,
+                                       command=lambda _c: (self.show_selected_price(),
+                                                           self.draw_chart()))
+        self.coin_menu.config(bg=BG, fg=FG, activebackground=ACCENT,
+                              font=("Segoe UI", 11), highlightthickness=0)
+        self.coin_menu.grid(row=0, column=0, sticky='w')
         self.price_label = tk.Label(inner, text="-", bg=PANEL, fg=FG,
-                                    font=("Segoe UI", 13, "bold"), width=22)
-        self.price_label.grid(row=0, column=1, padx=4)
-        tk.Label(inner, text="$", bg=PANEL, fg=FG,
-                 font=("Segoe UI", 12)).grid(row=0, column=2)
-        self.amount_entry = tk.Entry(inner, width=12, font=("Segoe UI", 12),
-                                     bg=BG, fg=FG, insertbackground=FG)
-        self.amount_entry.grid(row=0, column=3, padx=4)
-        tk.Button(inner, text="Buy", width=8, command=self.buy, bg=GREEN,
-                  fg="#10240f", font=("Segoe UI", 11, "bold"),
-                  relief='flat').grid(row=0, column=4, padx=4)
-        tk.Button(inner, text="Sell", width=8, command=self.sell, bg=RED,
-                  fg="#2b0f0f", font=("Segoe UI", 11, "bold"),
-                  relief='flat').grid(row=0, column=5, padx=4)
-        quick = tk.Frame(trade, bg=PANEL)
-        quick.pack(pady=(0, 6))
-        tk.Label(quick, text="Quick:", bg=PANEL, fg=MUTED).pack(side='left', padx=4)
+                                    font=("Segoe UI", 14, "bold"), anchor='e')
+        self.price_label.grid(row=0, column=1, sticky='e')
+        # Amount + quick amounts on one row.
+        amount_row = tk.Frame(inner, bg=PANEL)
+        amount_row.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(10, 0))
+        tk.Label(amount_row, text="$", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 12)).pack(side='left')
+        self.amount_entry = tk.Entry(amount_row, width=12,
+                                     font=("Segoe UI", 12), bg=BG, fg=FG,
+                                     insertbackground=FG)
+        self.amount_entry.pack(side='left', padx=(2, 10))
+        tk.Label(amount_row, text="Quick:", bg=PANEL, fg=MUTED).pack(side='left',
+                                                                      padx=2)
         for dollars in (25, 100, 500, 1000):
-            tk.Button(quick, text=f"${dollars}", bg=BG, fg=FG, relief='flat',
-                      command=lambda d=dollars: self.set_amount(d)).pack(side='left', padx=2)
+            tk.Button(amount_row, text=f"${dollars}", bg=BG, fg=FG,
+                      relief='flat',
+                      command=lambda d=dollars: self.set_amount(d)).pack(
+                          side='left', padx=2)
+        # Buy / Sell as two big halves.
+        action_row = tk.Frame(inner, bg=PANEL)
+        action_row.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(10, 0))
+        action_row.grid_columnconfigure(0, weight=1)
+        action_row.grid_columnconfigure(1, weight=1)
+        tk.Button(action_row, text="Buy", command=self.buy, bg=GREEN,
+                  fg="#10240f", font=("Segoe UI", 12, "bold"),
+                  relief='flat', pady=4).grid(row=0, column=0, sticky='ew',
+                                              padx=(0, 4))
+        tk.Button(action_row, text="Sell", command=self.sell, bg=RED,
+                  fg="#2b0f0f", font=("Segoe UI", 12, "bold"),
+                  relief='flat', pady=4).grid(row=0, column=1, sticky='ew',
+                                              padx=(4, 0))
         # Limit orders + price alerts share one target-price box.
         # Limit Buy/Sell use the $ amount above; alerts only use the target.
-        target = tk.Frame(trade, bg=PANEL)
-        target.pack(pady=(0, 10))
-        tk.Label(target, text="Target $", bg=PANEL, fg=FG,
-                 font=("Segoe UI", 11)).pack(side='left', padx=4)
-        self.target_entry = tk.Entry(target, width=12, font=("Segoe UI", 12),
-                                     bg=BG, fg=FG, insertbackground=FG)
-        self.target_entry.pack(side='left', padx=4)
-        for text, command in [('Limit Buy', lambda: self.limit_order('buy')),
-                              ('Limit Sell', lambda: self.limit_order('sell')),
-                              ('Alert Above', lambda: self.price_alert('above')),
-                              ('Alert Below', lambda: self.price_alert('below'))]:
-            tk.Button(target, text=text, command=command, bg=BG, fg=FG,
+        tk.Label(inner, text="Limit orders & price alerts", bg=PANEL,
+                 fg=MUTED, font=("Segoe UI", 10, "bold")).grid(
+                     row=3, column=0, columnspan=2, sticky='w', pady=(14, 6))
+        target_row = tk.Frame(inner, bg=PANEL)
+        target_row.grid(row=4, column=0, columnspan=2, sticky='ew')
+        tk.Label(target_row, text="Target $", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 11)).pack(side='left', padx=(0, 4))
+        self.target_entry = tk.Entry(target_row, width=14,
+                                     font=("Segoe UI", 12), bg=BG, fg=FG,
+                                     insertbackground=FG)
+        self.target_entry.pack(side='left')
+        limit_row = tk.Frame(inner, bg=PANEL)
+        limit_row.grid(row=5, column=0, columnspan=2, sticky='ew', pady=(8, 0))
+        for col in range(4):
+            limit_row.grid_columnconfigure(col, weight=1)
+        for col, (text, command) in enumerate([
+                ('Limit Buy', lambda: self.limit_order('buy')),
+                ('Limit Sell', lambda: self.limit_order('sell')),
+                ('Alert Above', lambda: self.price_alert('above')),
+                ('Alert Below', lambda: self.price_alert('below'))]):
+            tk.Button(limit_row, text=text, command=command, bg=BG, fg=FG,
                       font=("Segoe UI", 10, "bold"), relief='flat',
-                      padx=6).pack(side='left', padx=2)
+                      pady=4).grid(row=0, column=col, sticky='ew',
+                                   padx=(0 if col == 0 else 3,
+                                         0 if col == 3 else 3))
 
-        # --- Price chart ---
-        chart_head = tk.Frame(root, bg=BG)
-        chart_head.pack(fill='x', padx=16)
-        self.chart_title = tk.Label(chart_head, text="Price chart", bg=BG, fg=FG,
-                                    font=("Segoe UI", 12, "bold"))
+        # --- Right: price chart ---
+        chart_head = tk.Frame(right, bg=BG)
+        chart_head.pack(fill='x')
+        self.chart_title = tk.Label(chart_head, text="Price chart", bg=BG,
+                                    fg=FG, font=("Segoe UI", 12, "bold"))
         self.chart_title.pack(side='left')
         self.range_btns = {}
-        for label, hours in [('24H', 24), ('7D', 168), ('30D', 720)]:
+        for label, hours in [('30D', 720), ('7D', 168), ('24H', 24)]:
             btn = tk.Button(chart_head, text=label, relief='flat',
                             command=lambda h=hours: self.set_range(h))
             btn.pack(side='right', padx=2)
             self.range_btns[hours] = btn
-        self.chart = tk.Canvas(root, height=170, bg=PANEL,
+        self.chart = tk.Canvas(right, height=230, bg=PANEL,
                                highlightthickness=0)
-        self.chart.pack(fill='x', padx=16, pady=(4, 12))
+        self.chart.pack(fill='x', pady=(4, 12))
         self.chart.bind('<Configure>', lambda _e: self.draw_chart())
 
-        # --- History / Report toggle + list ---
-        toggle = tk.Frame(root, bg=BG)
-        toggle.pack(fill='x', padx=16)
+        # --- Right: tabbed list ---
+        toggle = tk.Frame(right, bg=BG)
+        toggle.pack(fill='x')
         self.history_btn = tk.Button(toggle, text="History", relief='flat',
                                      command=lambda: self.set_view('history'))
         self.history_btn.pack(side='left', padx=(0, 4))
@@ -153,12 +219,40 @@ class PaperTradeApp:
         self.orders_btn.pack(side='left', padx=(0, 4))
         self.alerts_btn = tk.Button(toggle, text="Alerts", relief='flat',
                                     command=lambda: self.set_view('alerts'))
-        self.alerts_btn.pack(side='left')
-        tk.Button(toggle, text="Refresh now", relief='flat', bg=BG, fg=MUTED,
-                  command=self.refresh).pack(side='right')
+        self.alerts_btn.pack(side='left', padx=(0, 4))
+        self.coins_btn = tk.Button(toggle, text="Coins", relief='flat',
+                                   command=lambda: self.set_view('coins'))
+        self.coins_btn.pack(side='left')
 
-        list_frame = tk.Frame(root, bg=BG)
-        list_frame.pack(fill='both', expand=True, padx=16, pady=(6, 4))
+        # Coin management form, shown only in the Coins view. Add/update
+        # verify the pair with Kraken before saving; pair may be blank
+        # when adding (defaults to SYMBOLUSD).
+        self.coin_form = tk.Frame(right, bg=PANEL)
+        form_inner = tk.Frame(self.coin_form, bg=PANEL)
+        form_inner.pack(pady=8)
+        tk.Label(form_inner, text="Symbol", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 10)).pack(side='left', padx=4)
+        self.coin_symbol_entry = tk.Entry(form_inner, width=8,
+                                          font=("Segoe UI", 11), bg=BG, fg=FG,
+                                          insertbackground=FG)
+        self.coin_symbol_entry.pack(side='left', padx=4)
+        tk.Label(form_inner, text="Pair", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 10)).pack(side='left', padx=4)
+        self.coin_pair_entry = tk.Entry(form_inner, width=11,
+                                        font=("Segoe UI", 11), bg=BG, fg=FG,
+                                        insertbackground=FG)
+        self.coin_pair_entry.pack(side='left', padx=4)
+        for text, command in [('Add', self.gui_add_coin),
+                              ('Update', self.gui_update_coin),
+                              ('Remove', self.gui_remove_coin),
+                              ('Reset', self.gui_reset_coins)]:
+            tk.Button(form_inner, text=text, command=command, bg=BG, fg=FG,
+                      font=("Segoe UI", 10, "bold"), relief='flat',
+                      padx=6).pack(side='left', padx=2)
+
+        list_frame = tk.Frame(right, bg=BG)
+        self.list_frame = list_frame
+        list_frame.pack(fill='both', expand=True, pady=(6, 4))
         scrollbar = tk.Scrollbar(list_frame)
         scrollbar.pack(side='right', fill='y')
         self.listbox = tk.Listbox(list_frame, font=("Consolas", 9), bg=PANEL,
@@ -168,10 +262,14 @@ class PaperTradeApp:
         scrollbar.config(command=self.listbox.yview)
         # Double-click a pending order to cancel it, an alert to delete it.
         self.listbox.bind('<Double-Button-1>', self.on_list_double_click)
+        # Clicking a coin in the Coins view fills the management form.
+        self.listbox.bind('<<ListboxSelect>>', self.on_list_select)
 
+        # --- Status bar ---
         self.status_label = tk.Label(root, text="", bg=BG, fg=MUTED,
                                      font=("Segoe UI", 10), anchor='w')
-        self.status_label.pack(fill='x', padx=16, pady=(2, 10))
+        self.status_label.grid(row=2, column=0, sticky='ew', padx=16,
+                               pady=(4, 10))
 
         self.refresh()
         self.root.after(REFRESH_MS, self.auto_refresh)
@@ -187,13 +285,18 @@ class PaperTradeApp:
 
     def set_view(self, view):
         self.view = view
+        if view == 'coins':
+            self.coin_form.pack(fill='x', pady=(8, 0),
+                                before=self.list_frame)
+        else:
+            self.coin_form.pack_forget()
         self.show_list(load_portfolio())
 
     def on_table_select(self, _event):
         selected = self.table.selection()
         if selected:
             coin = self.table.item(selected[0])['values'][0]
-            if coin in COINS:
+            if coin in self.coin_map:
                 self.coin_var.set(coin)
                 self.show_selected_price()
                 self.draw_chart()
@@ -216,7 +319,7 @@ class PaperTradeApp:
     def show_portfolio(self, portfolio):
         # Table shows total coin owned: available + reserved in limit sells.
         holdings = {}
-        for coin in COINS:
+        for coin in get_coins(portfolio):
             amount = (portfolio['holdings'].get(coin, 0)
                       + reserved_amount(portfolio, coin))
             if amount > 0:
@@ -270,12 +373,13 @@ class PaperTradeApp:
         for view, btn in [('history', self.history_btn),
                           ('report', self.report_btn),
                           ('orders', self.orders_btn),
-                          ('alerts', self.alerts_btn)]:
+                          ('alerts', self.alerts_btn),
+                          ('coins', self.coins_btn)]:
             btn.config(bg=ACCENT if self.view == view else PANEL, fg=FG)
         self.listbox.delete(0, tk.END)
         self.list_items = []
         if self.view == 'report':
-            prices = {c: self.prices[c] for c in COINS if c in self.prices}
+            prices = {c: self.prices[c] for c in get_coins(portfolio) if c in self.prices}
             for line in build_report(portfolio, prices):
                 self.listbox.insert(tk.END, line)
                 self.list_items.append(None)
@@ -303,6 +407,14 @@ class PaperTradeApp:
                 self.listbox.insert(tk.END, format_alert(alert))
                 self.list_items.append(('alert', alert['id']))
             self.listbox.see(tk.END)
+            return
+        if self.view == 'coins':
+            for symbol, (pair, key) in get_coins(portfolio).items():
+                held = portfolio['holdings'].get(symbol, 0)
+                held_text = f"  (holding {held:.8f})" if held > 0 else ""
+                self.listbox.insert(tk.END,
+                                    format_coin(symbol, pair, key) + held_text)
+                self.list_items.append(('coin', symbol))
             return
         history = portfolio.get('history', [])
         if not history:
@@ -353,7 +465,10 @@ class PaperTradeApp:
         portfolio = load_portfolio()
         events = []
         try:
-            self.tickers = fetch_tickers(list(COINS))
+            self.coin_map = get_coins(portfolio)
+            if self.coin_var.get() not in self.coin_map:
+                self.coin_var.set(default_coin(self.coin_map))
+            self.tickers = fetch_tickers(list(self.coin_map), self.coin_map)
             self.prices = {coin: t['price'] for coin, t in self.tickers.items()}
             # The GUI is the engine: every refresh checks limit orders
             # and price alerts against the fresh prices.
@@ -361,7 +476,7 @@ class PaperTradeApp:
             if events:
                 save_portfolio(portfolio)
             self.set_status("Prices updated. Auto-refresh every 30s.")
-        except requests.exceptions.RequestException as e:
+        except (requests.exceptions.RequestException, KrakenError) as e:
             self.set_status(f"Error fetching prices: {e}", RED)
         self.show_portfolio(portfolio)
         if events:
@@ -385,8 +500,8 @@ class PaperTradeApp:
             return
         if coin not in self.chart_cache:
             try:
-                self.chart_cache[coin] = fetch_ohlc(coin)
-            except (requests.exceptions.RequestException, KeyError) as e:
+                self.chart_cache[coin] = fetch_ohlc(coin, coin_map=self.coin_map)
+            except (requests.exceptions.RequestException, KrakenError, KeyError) as e:
                 canvas.create_text(width // 2, height // 2, fill=MUTED,
                                    text=f"Chart unavailable: {e}")
                 return
@@ -459,8 +574,8 @@ class PaperTradeApp:
             self.set_status(f"Error: not enough cash. You have ${portfolio['cash']:,.2f}.", RED)
             return
         try:
-            price = fetch_price(coin)
-        except requests.exceptions.RequestException as e:
+            price = fetch_price(coin, get_coins(portfolio))
+        except (requests.exceptions.RequestException, KrakenError) as e:
             self.set_status(f"Error fetching {coin} price: {e}", RED)
             return
         self.prices[coin] = price
@@ -481,8 +596,8 @@ class PaperTradeApp:
         coin = self.coin_var.get()
         portfolio = load_portfolio()
         try:
-            price = fetch_price(coin)
-        except requests.exceptions.RequestException as e:
+            price = fetch_price(coin, get_coins(portfolio))
+        except (requests.exceptions.RequestException, KrakenError) as e:
             self.set_status(f"Error fetching {coin} price: {e}", RED)
             return
         self.prices[coin] = price
@@ -547,6 +662,114 @@ class PaperTradeApp:
                             f"{format_price(target)}. Double-click it in "
                             f"Alerts to delete.", GREEN)
 
+    # ---------- coin management ----------
+
+    def rebuild_coin_menu(self):
+        """Refresh the coin dropdown after the coin list changes."""
+        self.coin_map = get_coins(load_portfolio())
+        menu = self.coin_menu['menu']
+        menu.delete(0, 'end')
+        for coin in self.coin_map:
+            menu.add_command(label=coin,
+                             command=lambda c=coin: self.select_coin(c))
+        if self.coin_var.get() not in self.coin_map:
+            self.coin_var.set(default_coin(self.coin_map))
+
+    def select_coin(self, coin):
+        self.coin_var.set(coin)
+        self.show_selected_price()
+        self.draw_chart()
+
+    def on_list_select(self, _event):
+        """Clicking a coin in the Coins view fills the management form."""
+        if self.view != 'coins':
+            return
+        selection = self.listbox.curselection()
+        if not selection:
+            return
+        index = selection[0]
+        if index >= len(self.list_items) or not self.list_items[index]:
+            return
+        kind, symbol = self.list_items[index]
+        if kind != 'coin':
+            return
+        coin_map = get_coins(load_portfolio())
+        if symbol in coin_map:
+            self.coin_symbol_entry.delete(0, tk.END)
+            self.coin_symbol_entry.insert(0, symbol)
+            self.coin_pair_entry.delete(0, tk.END)
+            self.coin_pair_entry.insert(0, coin_map[symbol][0])
+
+    def _coin_form_symbol(self):
+        return self.coin_symbol_entry.get().strip().upper()
+
+    def _after_coin_change(self, message):
+        self.rebuild_coin_menu()
+        self.refresh()
+        self.set_view('coins')
+        self.set_status(message, GREEN)
+
+    def gui_add_coin(self):
+        symbol = self._coin_form_symbol()
+        pair = self.coin_pair_entry.get().strip().upper() or f'{symbol}USD'
+        portfolio = load_portfolio()
+        if symbol in get_coins(portfolio):
+            self.set_status(f"{symbol} is already in your list. "
+                            f"Use Update to change its pair.", RED)
+            return
+        try:
+            key, price = resolve_coin_pair(pair)
+            symbol, pair, key = add_coin(portfolio, symbol, pair, key)
+        except (requests.exceptions.RequestException, KrakenError,
+                ValueError) as e:
+            self.set_status(f"Could not add {symbol} ({pair}): {e}", RED)
+            return
+        save_portfolio(portfolio)
+        self._after_coin_change(
+            f"Added {format_coin(symbol, pair, key)} — "
+            f"live price {format_price(price)}.")
+
+    def gui_update_coin(self):
+        symbol = self._coin_form_symbol()
+        pair = self.coin_pair_entry.get().strip().upper()
+        if not pair:
+            self.set_status("Enter the new Kraken pair first.", RED)
+            return
+        portfolio = load_portfolio()
+        try:
+            key, price = resolve_coin_pair(pair)
+            symbol, pair, key = update_coin(portfolio, symbol, pair, key)
+        except (requests.exceptions.RequestException, KrakenError,
+                ValueError) as e:
+            self.set_status(f"Could not update {symbol}: {e}", RED)
+            return
+        save_portfolio(portfolio)
+        self._after_coin_change(
+            f"Updated {format_coin(symbol, pair, key)} — "
+            f"live price {format_price(price)}.")
+
+    def gui_remove_coin(self):
+        symbol = self._coin_form_symbol()
+        portfolio = load_portfolio()
+        try:
+            symbol, _pair, _key = remove_coin(portfolio, symbol)
+        except ValueError as e:
+            self.set_status(str(e), RED)
+            return
+        save_portfolio(portfolio)
+        self._after_coin_change(
+            f"Removed {symbol}. Past trades stay in history.")
+
+    def gui_reset_coins(self):
+        portfolio = load_portfolio()
+        try:
+            coin_map = reset_coins(portfolio)
+        except ValueError as e:
+            self.set_status(str(e), RED)
+            return
+        save_portfolio(portfolio)
+        self._after_coin_change(
+            f"Coin list reset to the {len(coin_map)} defaults.")
 
 if __name__ == '__main__':
     root = tk.Tk()
