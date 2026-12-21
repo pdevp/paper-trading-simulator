@@ -2,3 +2,7 @@ __pycache__/
 .venv/
 portfolio.json
 .env
+
+history.csv
+report.csv
+portfolio.xlsx

@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import Mock, patch
 
 import paper_trade as pt
@@ -321,6 +322,141 @@ class TestCoinManagement(unittest.TestCase):
             loaded = pt.load_portfolio(path)
         self.assertIn('PEPE', pt.get_coins(loaded))
         self.assertNotIn('UNI', pt.get_coins(loaded))
+
+
+
+class TestAllocation(unittest.TestCase):
+    def test_cash_and_coins_sorted_with_percents(self):
+        portfolio = fresh_portfolio()
+        portfolio['cash'] = 9000
+        portfolio['holdings'] = {'BTC': 0.01, 'ETH': 0.2}
+        slices = pt.allocation(portfolio, {'BTC': 50000, 'ETH': 2500})
+        self.assertEqual([label for label, _v, _p in slices],
+                         ['Cash', 'BTC', 'ETH'])
+        self.assertAlmostEqual(slices[0][1], 9000)
+        self.assertAlmostEqual(slices[1][1], 500)
+        self.assertAlmostEqual(sum(p for _l, _v, p in slices), 100.0)
+
+    def test_reserved_cash_and_coin_count(self):
+        portfolio = fresh_portfolio()
+        portfolio['cash'] = 9725
+        pt.place_limit_order(portfolio, 'buy', 'ETH', 25, 100)
+        portfolio['holdings'] = {'BTC': 0.01}
+        pt.place_limit_order(portfolio, 'sell', 'BTC', 250, 60000)
+        slices = dict((label, value) for label, value, _p
+                      in pt.allocation(portfolio, {'BTC': 50000}))
+        self.assertAlmostEqual(slices['Cash'], 9725)
+        self.assertAlmostEqual(slices['BTC'], 500)
+
+    def test_all_cash_is_one_slice(self):
+        slices = pt.allocation(fresh_portfolio(), {})
+        self.assertEqual(len(slices), 1)
+        self.assertEqual(slices[0][0], 'Cash')
+        self.assertAlmostEqual(slices[0][2], 100.0)
+
+
+class TestResetAndExport(unittest.TestCase):
+    def test_reset_keeps_coins_clears_everything_else(self):
+        portfolio = fresh_portfolio()
+        pt.add_coin(portfolio, 'PEPE', 'PEPEUSD', 'PEPEUSD')
+        pt.apply_buy(portfolio, 'BTC', 100, 50000)
+        pt.place_limit_order(portfolio, 'buy', 'ETH', 25, 100)
+        pt.place_alert(portfolio, 'BTC', 'above', 60000)
+        pt.reset_portfolio(portfolio)
+        self.assertEqual(portfolio['cash'], pt.STARTING_CASH)
+        self.assertEqual(portfolio['holdings'], {})
+        self.assertEqual(portfolio['history'], [])
+        self.assertEqual(portfolio['orders'], [])
+        self.assertEqual(portfolio['alerts'], [])
+        self.assertIn('PEPE', pt.get_coins(portfolio))
+
+    def test_export_history_csv(self):
+        portfolio = fresh_portfolio()
+        pt.apply_buy(portfolio, 'BTC', 100, 50000)
+        pt.apply_sell(portfolio, 'BTC', 50, 51000)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'history.csv')
+            self.assertEqual(pt.export_history_csv(portfolio, path), 2)
+            lines = open(path).read().strip().splitlines()
+        self.assertEqual(lines[0],
+                         'time,type,coin,dollars,amount,price,fee,source')
+        self.assertIn(',buy,BTC,100.00,', lines[1])
+        self.assertIn(',sell,BTC,50.00,', lines[2])
+
+    def test_export_report_csv(self):
+        portfolio = fresh_portfolio()
+        pt.apply_buy(portfolio, 'BTC', 100, 50000)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'report.csv')
+            self.assertEqual(
+                pt.export_report_csv(portfolio, {'BTC': 51000}, path), 1)
+            lines = open(path).read().strip().splitlines()
+        self.assertEqual(lines[0], 'coin,money_in,money_out,held_value,'
+                                   'fees,net,net_percent')
+        self.assertTrue(lines[1].startswith('BTC,100.00,0.00,'))
+
+
+
+    def test_export_xlsx_two_sheets(self):
+        portfolio = fresh_portfolio()
+        pt.apply_buy(portfolio, 'BTC', 100, 50000)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'portfolio.xlsx')
+            history_rows, report_rows = pt.export_xlsx(
+                portfolio, {'BTC': 51000}, path)
+            self.assertEqual((history_rows, report_rows), (1, 1))
+            with zipfile.ZipFile(path) as archive:
+                names = archive.namelist()
+                workbook = archive.read('xl/workbook.xml').decode()
+                history = archive.read('xl/worksheets/sheet1.xml').decode()
+                report = archive.read('xl/worksheets/sheet2.xml').decode()
+        self.assertIn('[Content_Types].xml', names)
+        self.assertIn('name="History"', workbook)
+        self.assertIn('name="Report"', workbook)
+        self.assertIn('<t>BTC</t>', history)
+        self.assertIn('<v>100</v>', history)  # dollars stay numeric
+        self.assertIn('<t>money_in</t>', report)
+
+
+class TestBacktest(unittest.TestCase):
+    def test_uptrend_strategy_holds_and_gains(self):
+        closes = [100 + i for i in range(300)]  # steady climb
+        result = pt.backtest_sma(closes, fast=24, slow=168)
+        self.assertGreater(result['final_value'], result['starting_cash'])
+        self.assertTrue(result['still_holding'])
+        self.assertEqual(len(result['trades']), 1)
+        self.assertEqual(result['trades'][0]['action'], 'buy')
+
+    def test_downtrend_strategy_stays_in_cash(self):
+        closes = [400 - i for i in range(300)]  # steady fall
+        result = pt.backtest_sma(closes, fast=24, slow=168)
+        self.assertAlmostEqual(result['final_value'],
+                               result['starting_cash'])
+        self.assertEqual(result['trades'], [])
+        self.assertLess(result['buy_hold_value'], result['starting_cash'])
+
+    def test_crossover_round_trip_charges_fees(self):
+        closes = ([100] * 50 + [100 + i * 2 for i in range(50)]
+                  + [200 - i * 2 for i in range(50)] + [100] * 50)
+        result = pt.backtest_sma(closes, fast=5, slow=20)
+        actions = [t['action'] for t in result['trades']]
+        self.assertIn('buy', actions)
+        self.assertIn('sell', actions)
+        self.assertTrue(all(t['fee'] > 0 for t in result['trades']))
+
+    def test_invalid_windows_raise(self):
+        with self.assertRaises(ValueError):
+            pt.backtest_sma([100] * 300, fast=168, slow=24)
+        with self.assertRaises(ValueError):
+            pt.backtest_sma([100] * 100, fast=24, slow=168)
+
+    def test_format_backtest_mentions_both_results(self):
+        result = pt.backtest_sma([100 + i for i in range(300)],
+                                 fast=24, slow=168)
+        text = '\n'.join(pt.format_backtest('BTC', result))
+        self.assertIn('Backtest BTC', text)
+        self.assertIn('Strategy:', text)
+        self.assertIn('Buy & hold:', text)
 
 
 if __name__ == '__main__':

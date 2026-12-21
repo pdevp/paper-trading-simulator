@@ -54,6 +54,10 @@ cd paper-trading-simulator
 | `python paper_trade.py update-coin DOGE DOGEUSD` | Change a coin's Kraken pair (reply key re-discovered) |
 | `python paper_trade.py remove-coin PEPE` | Remove a coin from your list |
 | `python paper_trade.py reset-coins` | Restore the 14 default coins |
+| `python paper_trade.py allocation` | Cash vs each coin as value and percent of the portfolio |
+| `python paper_trade.py backtest BTC 24 168` | SMA-crossover backtest on ~30 days of hourly candles vs buy & hold |
+| `python paper_trade.py export` | Write `history.csv`, `report.csv`, and `portfolio.xlsx` (`export history` / `export report` / `export xlsx` for one) |
+| `python paper_trade.py reset` | Start over with fresh $10,000 (asks first; `--yes` skips; coin list kept) |
 
 Amounts are in dollars. Buys are limited by the cash available, and sells
 by the value of the coin held. The coin is optional in most commands and
@@ -104,6 +108,31 @@ trading.
 Prices are formatted to suit the coin, so sub-cent coins display properly:
 BTC as `$46,747.30`, ADA as `$0.1340`, SHIB as `$0.00000332`.
 
+### Allocation, backtesting, reset, and export
+
+`allocation` breaks the portfolio into cash (including cash reserved
+by limit orders) and each coin held, as value and percent — the same
+numbers behind the GUI donut.
+
+`backtest [COIN] [fast_hours] [slow_hours]` replays a simple
+moving-average crossover over about 30 days of Kraken hourly candles:
+all-in when the fast average is above the slow average, sell when it
+drops below, with the 0.26% fee on every trade. It reports the result
+against buy-and-hold over the same period. Defaults are BTC, 24h/168h.
+A strategy that wins a backtest is not guaranteed to win live — that
+gap is exactly what the simulator is for.
+
+`export` writes `history.csv` (every trade), `report.csv` (per-coin
+P/L), and `portfolio.xlsx` (both as History and Report sheets in one
+Excel workbook, numbers kept numeric) next to the program files. The
+.xlsx writer uses only the Python standard library — no extra package
+to install. `export history`, `export report`, and `export xlsx`
+write just one of them.
+
+`reset` starts over with fresh $10,000: holdings, history, limit
+orders, and alerts are erased, but your managed coin list is kept. It
+asks for confirmation unless you pass `--yes`.
+
 ## GUI
 
 ```powershell
@@ -122,11 +151,17 @@ A dark-themed Tkinter window with:
   Alert Below buttons (limit orders use the amount box too)
 - A price chart for the selected coin, drawn from Kraken's hourly candles,
   with 24H / 7D / 30D range buttons and high, low, and percent change
-- History, Report, Orders, Alerts, and Coins tabs with a scrollbar;
+- An allocation donut under the trade panel — cash vs each coin, with a
+  percent legend, updated on every refresh
+- History, Report, Orders, Alerts, Coins, and Backtest tabs with a
+  scrollbar; the Backtest tab runs an SMA crossover (fast/slow hours)
+  on the selected coin and compares it with buy & hold, fees included;
   the Coins tab lists your coins with a symbol/pair form and
   Add / Update / Remove / Reset buttons — click a coin
   in the list to fill the form;
   double-click a pending order to cancel it or an alert to delete it
+- Export (CSV + .xlsx) and Reset buttons in the header (Reset asks for
+  confirmation and keeps your coin list)
 - Automatic price refresh every 30 seconds (plus a "Refresh now" button),
   which also checks limit orders and price alerts and announces fills
   and triggers in the status line
@@ -158,6 +193,7 @@ python -m unittest test_paper_trade -v
 
 The tests cover trade fees, limit-order reservation/fill/cancel, price
 alerts, coin management (add/update/remove/reset and its safeguards),
-the report math, and old portfolio files. They pass prices in directly
+allocation, reset/export, the SMA backtest, the report math, and old
+portfolio files. They pass prices in directly
 or mock Kraken's replies, so they need no network and never touch your
 real `portfolio.json`.

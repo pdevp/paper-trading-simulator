@@ -1,17 +1,20 @@
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 import requests
 
-from paper_trade import (KrakenError, STARTING_CASH, add_coin, apply_buy,
-                         apply_sell, build_report, cancel_order, coin_stats,
-                         default_coin, delete_alert, fetch_ohlc, fetch_price,
-                         fetch_tickers, format_alert, format_coin, format_order,
+from paper_trade import (KrakenError, STARTING_CASH, add_coin, allocation,
+                         apply_buy, apply_sell, backtest_sma, build_report,
+                         cancel_order, coin_stats, default_coin, delete_alert,
+                         export_history_csv, export_report_csv, export_xlsx,
+                         fetch_ohlc,
+                         fetch_price, fetch_tickers, format_alert,
+                         format_backtest, format_coin, format_order,
                          format_price, get_coins, load_portfolio, place_alert,
                          place_limit_order, process_orders_and_alerts,
                          remove_coin, reserved_amount, reserved_cash,
-                         reset_coins, resolve_coin_pair, save_portfolio,
-                         update_coin)
+                         reset_coins, reset_portfolio, resolve_coin_pair,
+                         save_portfolio, update_coin)
 
 # Dark theme palette
 BG = "#1e1e2e"
@@ -21,6 +24,8 @@ MUTED = "#9a9ab0"
 GREEN = "#4ade80"
 RED = "#f87171"
 ACCENT = "#7c6ff0"
+DONUT_COLORS = ["#7c6ff0", "#4ade80", "#fbbf24", "#38bdf8", "#f87171",
+                "#a78bfa", "#34d399", "#fb923c", "#94a3b8", "#f472b6"]
 
 REFRESH_MS = 30_000  # auto-refresh prices every 30 seconds
 
@@ -29,14 +34,15 @@ class PaperTradeApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Paper Trading Simulator")
-        self.root.geometry("1180x780")
+        self.root.geometry("1180x840")
         self.root.minsize(980, 700)
         self.root.configure(bg=BG)
         self.prices = {}
         self.tickers = {}
         self.chart_range = 168  # hours shown: 24, 168 (7d), 720 (30d)
         self.chart_cache = {}
-        self.view = 'history'  # history | report | orders | alerts
+        self.view = 'history'  # history | report | orders | alerts | coins | backtest
+        self.backtest_lines = []
         self.list_items = []  # (kind, id) per listbox line, for double-click
 
         style = ttk.Style()
@@ -80,6 +86,12 @@ class PaperTradeApp:
         tk.Button(header_actions, text="Refresh now", relief='flat', bg=PANEL,
                   fg=FG, font=("Segoe UI", 10),
                   command=self.refresh).pack(side='left', padx=(0, 6))
+        tk.Button(header_actions, text="Export", relief='flat', bg=PANEL,
+                  fg=FG, font=("Segoe UI", 10),
+                  command=self.gui_export).pack(side='left', padx=(0, 6))
+        tk.Button(header_actions, text="Reset", relief='flat', bg=PANEL,
+                  fg=RED, font=("Segoe UI", 10),
+                  command=self.gui_reset).pack(side='left', padx=(0, 6))
         tk.Button(header_actions, text="Manage coins", bg=ACCENT, fg=FG,
                   relief='flat', font=("Segoe UI", 10, "bold"),
                   command=lambda: self.set_view('coins')).pack(side='left')
@@ -188,6 +200,22 @@ class PaperTradeApp:
                                    padx=(0 if col == 0 else 3,
                                          0 if col == 3 else 3))
 
+        # --- Left: allocation donut ---
+        tk.Label(left, text="Allocation", bg=BG, fg=FG,
+                 font=("Segoe UI", 12, "bold")).pack(anchor='w', pady=(14, 4))
+        donut_frame = tk.Frame(left, bg=PANEL)
+        donut_frame.pack(fill='x')
+        self.donut = tk.Canvas(donut_frame, height=180, bg=PANEL,
+                               highlightthickness=0)
+        self.donut.pack(side='left', fill='both', expand=True)
+        self.donut.bind('<Configure>', lambda _e: self.draw_donut())
+        self.donut_legend = tk.Label(donut_frame, text="", bg=PANEL, fg=FG,
+                                     font=("Consolas", 9), anchor='nw',
+                                     justify='left')
+        self.donut_legend.pack(side='right', padx=(0, 16), pady=12,
+                               anchor='n')
+        self._donut_portfolio = None
+
         # --- Right: price chart ---
         chart_head = tk.Frame(right, bg=BG)
         chart_head.pack(fill='x')
@@ -222,7 +250,10 @@ class PaperTradeApp:
         self.alerts_btn.pack(side='left', padx=(0, 4))
         self.coins_btn = tk.Button(toggle, text="Coins", relief='flat',
                                    command=lambda: self.set_view('coins'))
-        self.coins_btn.pack(side='left')
+        self.coins_btn.pack(side='left', padx=(0, 4))
+        self.backtest_btn = tk.Button(toggle, text="Backtest", relief='flat',
+                                      command=lambda: self.set_view('backtest'))
+        self.backtest_btn.pack(side='left')
 
         # Coin management form, shown only in the Coins view. Add/update
         # verify the pair with Kraken before saving; pair may be blank
@@ -249,6 +280,31 @@ class PaperTradeApp:
             tk.Button(form_inner, text=text, command=command, bg=BG, fg=FG,
                       font=("Segoe UI", 10, "bold"), relief='flat',
                       padx=6).pack(side='left', padx=2)
+
+        # Backtest form, shown only in the Backtest view. Runs an SMA
+        # crossover on the selected coin's hourly Kraken candles.
+        self.backtest_form = tk.Frame(right, bg=PANEL)
+        bt_inner = tk.Frame(self.backtest_form, bg=PANEL)
+        bt_inner.pack(pady=8)
+        tk.Label(bt_inner, text="SMA crossover (selected coin):", bg=PANEL,
+                 fg=FG, font=("Segoe UI", 10)).pack(side='left', padx=4)
+        tk.Label(bt_inner, text="Fast (h)", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 10)).pack(side='left', padx=4)
+        self.bt_fast_entry = tk.Entry(bt_inner, width=5,
+                                      font=("Segoe UI", 11), bg=BG, fg=FG,
+                                      insertbackground=FG)
+        self.bt_fast_entry.insert(0, '24')
+        self.bt_fast_entry.pack(side='left', padx=4)
+        tk.Label(bt_inner, text="Slow (h)", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 10)).pack(side='left', padx=4)
+        self.bt_slow_entry = tk.Entry(bt_inner, width=5,
+                                      font=("Segoe UI", 11), bg=BG, fg=FG,
+                                      insertbackground=FG)
+        self.bt_slow_entry.insert(0, '168')
+        self.bt_slow_entry.pack(side='left', padx=4)
+        tk.Button(bt_inner, text="Run", command=self.gui_backtest,
+                  bg=ACCENT, fg=FG, font=("Segoe UI", 10, "bold"),
+                  relief='flat', padx=8).pack(side='left', padx=4)
 
         list_frame = tk.Frame(right, bg=BG)
         self.list_frame = list_frame
@@ -290,6 +346,11 @@ class PaperTradeApp:
                                 before=self.list_frame)
         else:
             self.coin_form.pack_forget()
+        if view == 'backtest':
+            self.backtest_form.pack(fill='x', pady=(8, 0),
+                                    before=self.list_frame)
+        else:
+            self.backtest_form.pack_forget()
         self.show_list(load_portfolio())
 
     def on_table_select(self, _event):
@@ -367,6 +428,8 @@ class PaperTradeApp:
             self.total_label.config(text="$-")
             self.pl_label.config(text="prices unavailable", fg=MUTED)
         self.show_selected_price()
+        self._donut_portfolio = portfolio
+        self.draw_donut()
         self.show_list(portfolio)
 
     def show_list(self, portfolio):
@@ -374,7 +437,8 @@ class PaperTradeApp:
                           ('report', self.report_btn),
                           ('orders', self.orders_btn),
                           ('alerts', self.alerts_btn),
-                          ('coins', self.coins_btn)]:
+                          ('coins', self.coins_btn),
+                          ('backtest', self.backtest_btn)]:
             btn.config(bg=ACCENT if self.view == view else PANEL, fg=FG)
         self.listbox.delete(0, tk.END)
         self.list_items = []
@@ -407,6 +471,16 @@ class PaperTradeApp:
                 self.listbox.insert(tk.END, format_alert(alert))
                 self.list_items.append(('alert', alert['id']))
             self.listbox.see(tk.END)
+            return
+        if self.view == 'backtest':
+            lines = self.backtest_lines or [
+                "Pick a coin in the trade panel, set fast/slow hours,",
+                "and click Run backtest. Strategy: all-in when the fast",
+                "average is above the slow, sell when it drops below.",
+                "Compared against buy & hold, fees included."]
+            for line in lines:
+                self.listbox.insert(tk.END, line)
+                self.list_items.append(None)
             return
         if self.view == 'coins':
             for symbol, (pair, key) in get_coins(portfolio).items():
@@ -679,6 +753,88 @@ class PaperTradeApp:
         self.coin_var.set(coin)
         self.show_selected_price()
         self.draw_chart()
+
+    def draw_donut(self):
+        portfolio = self._donut_portfolio or load_portfolio()
+        slices = allocation(portfolio, self.prices)
+        canvas = self.donut
+        canvas.delete('all')
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
+        if width < 60 or height < 60 or not slices:
+            self.donut_legend.config(text="")
+            return
+        radius = min(width, height) / 2 - 14
+        cx, cy = width / 2, height / 2
+        start = 90.0
+        legend = []
+        for i, (label, value, percent) in enumerate(slices):
+            color = DONUT_COLORS[i % len(DONUT_COLORS)]
+            extent = -percent * 3.6
+            if percent >= 99.95:
+                canvas.create_oval(cx - radius, cy - radius, cx + radius,
+                                   cy + radius, fill=color, outline=PANEL)
+            else:
+                canvas.create_arc(cx - radius, cy - radius, cx + radius,
+                                  cy + radius, start=start, extent=extent,
+                                  fill=color, outline=PANEL, width=2)
+            start += extent
+            legend.append(f"{label:6} {percent:5.1f}%  ${value:,.0f}")
+        inner = radius * 0.58
+        canvas.create_oval(cx - inner, cy - inner, cx + inner, cy + inner,
+                           fill=PANEL, outline=PANEL)
+        total = sum(value for _l, value, _p in slices)
+        canvas.create_text(cx, cy, text=f"${total:,.0f}", fill=FG,
+                           font=("Segoe UI", 13, "bold"))
+        self.donut_legend.config(text="\n".join(legend))
+
+    def gui_export(self):
+        portfolio = load_portfolio()
+        try:
+            history_rows = export_history_csv(portfolio)
+            report_rows = export_report_csv(portfolio, self.prices)
+            export_xlsx(portfolio, self.prices)
+        except OSError as e:
+            self.set_status(f"Export failed: {e}", RED)
+            return
+        self.set_status(f"Exported history.csv ({history_rows} trades), "
+                        f"report.csv ({report_rows} coins), and "
+                        f"portfolio.xlsx next to the program files.", GREEN)
+
+    def gui_reset(self):
+        if not messagebox.askyesno(
+                "Reset portfolio",
+                f"Start over with ${STARTING_CASH:,} cash?\n\n"
+                "Holdings, history, limit orders, and alerts are erased. "
+                "Your coin list is kept."):
+            return
+        portfolio = reset_portfolio(load_portfolio())
+        save_portfolio(portfolio)
+        self.backtest_lines = []
+        self.refresh()
+        self.set_status(f"Portfolio reset to ${STARTING_CASH:,.2f}. "
+                        f"Coin list kept.", GREEN)
+
+    def gui_backtest(self):
+        coin = self.coin_var.get()
+        try:
+            fast = int(self.bt_fast_entry.get())
+            slow = int(self.bt_slow_entry.get())
+        except ValueError:
+            self.set_status("Fast/slow must be whole hours.", RED)
+            return
+        try:
+            closes = fetch_ohlc(coin, coin_map=self.coin_map)
+            result = backtest_sma(closes, fast=fast, slow=slow)
+        except (requests.exceptions.RequestException, KrakenError,
+                ValueError) as e:
+            self.set_status(f"Backtest failed: {e}", RED)
+            return
+        self.backtest_lines = format_backtest(coin, result)
+        self.show_list(load_portfolio())
+        self.set_status(f"Backtest done: {coin} {fast}h/{slow}h "
+                        f"{result['return_pct']:+.2f}% vs buy & hold "
+                        f"{result['buy_hold_pct']:+.2f}%.", GREEN)
 
     def on_list_select(self, _event):
         """Clicking a coin in the Coins view fills the management form."""

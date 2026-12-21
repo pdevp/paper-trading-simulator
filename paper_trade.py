@@ -1,5 +1,9 @@
-import requests
+import csv
 import json
+import zipfile
+from xml.sax.saxutils import escape as xml_escape
+
+import requests
 import re
 import sys
 from datetime import datetime
@@ -650,6 +654,288 @@ def parse_alert_args(args, coin_map=None):
     return coin, args[0].lower(), target_price
 
 
+# ---------- allocation, reset, export, backtesting ----------
+
+def allocation(portfolio, prices):
+    """Portfolio breakdown for the donut chart.
+
+    Returns [(label, value, percent), ...] sorted largest first: one
+    slice for cash (including cash reserved by limit orders) and one
+    per coin held (including coin reserved by pending limit sells).
+    """
+    normalize_portfolio(portfolio)
+    slices = [('Cash', portfolio['cash'] + reserved_cash(portfolio))]
+    for coin in get_coins(portfolio):
+        held = (portfolio['holdings'].get(coin, 0)
+                + reserved_amount(portfolio, coin))
+        if held > 0 and coin in prices:
+            slices.append((coin, held * prices[coin]))
+    total = sum(value for _label, value in slices)
+    if total <= 0:
+        return []
+    result = [(label, value, value / total * 100)
+              for label, value in slices if value > 0]
+    result.sort(key=lambda item: item[1], reverse=True)
+    return result
+
+
+def reset_portfolio(portfolio):
+    """Start over with fresh cash. The user's coin list is kept."""
+    normalize_portfolio(portfolio)
+    coins = portfolio.get('coins')
+    portfolio.clear()
+    portfolio.update({'cash': STARTING_CASH, 'holdings': {}, 'cost': {},
+                      'history': [], 'orders': [], 'alerts': [],
+                      'next_order_id': 1, 'next_alert_id': 1})
+    if coins:
+        portfolio['coins'] = coins
+    normalize_portfolio(portfolio)
+    return portfolio
+
+
+def export_history_csv(portfolio, path='history.csv'):
+    """Write trade history to a CSV file; returns the row count."""
+    normalize_portfolio(portfolio)
+    rows = portfolio.get('history', [])
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(['time', 'type', 'coin', 'dollars', 'amount',
+                         'price', 'fee', 'source'])
+        for trade in rows:
+            writer.writerow([trade.get('time', ''), trade.get('type', ''),
+                             trade.get('coin', 'BTC'),
+                             f"{trade.get('dollars', 0):.2f}",
+                             f"{trade.get('amount', trade.get('btc', 0)):.8f}",
+                             f"{trade.get('price', 0):.8f}",
+                             f"{trade.get('fee', 0):.2f}",
+                             trade.get('source', 'market')])
+    return len(rows)
+
+
+def export_report_csv(portfolio, prices, path='report.csv'):
+    """Write the per-coin P/L report to a CSV file; returns row count."""
+    normalize_portfolio(portfolio)
+    stats = coin_stats(portfolio)
+    for coin, amount in portfolio['holdings'].items():
+        if amount > 0 or reserved_amount(portfolio, coin) > 0:
+            stats.setdefault(coin, {'in': 0.0, 'out': 0.0, 'fees': 0.0})
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(['coin', 'money_in', 'money_out', 'held_value',
+                         'fees', 'net', 'net_percent'])
+        for coin in sorted(stats):
+            entry = stats[coin]
+            held = (portfolio['holdings'].get(coin, 0)
+                    + reserved_amount(portfolio, coin))
+            value = held * prices.get(coin, 0) if held > 0 else 0.0
+            net = entry['out'] + value - entry['in']
+            percent = (net / entry['in'] * 100) if entry['in'] else 0.0
+            writer.writerow([coin, f"{entry['in']:.2f}",
+                             f"{entry['out']:.2f}", f"{value:.2f}",
+                             f"{entry['fees']:.2f}", f"{net:.2f}",
+                             f"{percent:.2f}"])
+    return len(stats)
+
+
+def _history_rows(portfolio):
+    rows = [['time', 'type', 'coin', 'dollars', 'amount', 'price', 'fee',
+             'source']]
+    for trade in portfolio.get('history', []):
+        rows.append([trade.get('time', ''), trade.get('type', ''),
+                     trade.get('coin', 'BTC'), trade.get('dollars', 0),
+                     trade.get('amount', trade.get('btc', 0)),
+                     trade.get('price', 0), trade.get('fee', 0),
+                     trade.get('source', 'market')])
+    return rows
+
+
+def _report_rows(portfolio, prices):
+    stats = coin_stats(portfolio)
+    for coin, amount in portfolio['holdings'].items():
+        if amount > 0 or reserved_amount(portfolio, coin) > 0:
+            stats.setdefault(coin, {'in': 0.0, 'out': 0.0, 'fees': 0.0})
+    rows = [['coin', 'money_in', 'money_out', 'held_value', 'fees', 'net',
+             'net_percent']]
+    for coin in sorted(stats):
+        entry = stats[coin]
+        held = (portfolio['holdings'].get(coin, 0)
+                + reserved_amount(portfolio, coin))
+        value = held * prices.get(coin, 0) if held > 0 else 0.0
+        net = entry['out'] + value - entry['in']
+        percent = (net / entry['in'] * 100) if entry['in'] else 0.0
+        rows.append([coin, entry['in'], entry['out'], value,
+                     entry['fees'], net, percent])
+    return rows
+
+
+def _xlsx_sheet_xml(rows):
+    """One worksheet as SpreadsheetML. Numbers stay numbers (so Excel
+    can sum them); strings use inlineStr, avoiding a shared-strings
+    table. This keeps .xlsx export dependency-free: an .xlsx file is
+    just a zip of XML parts, all writable with the standard library."""
+    def column_name(index):
+        name = ''
+        index += 1
+        while index:
+            index, remainder = divmod(index - 1, 26)
+            name = chr(65 + remainder) + name
+        return name
+
+    parts = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+             '<worksheet xmlns="http://schemas.openxmlformats.org/'
+             'spreadsheetml/2006/main"><sheetData>']
+    for row_index, row in enumerate(rows, start=1):
+        parts.append(f'<row r="{row_index}">')
+        for col_index, value in enumerate(row):
+            ref = f'{column_name(col_index)}{row_index}'
+            if isinstance(value, (int, float)):
+                parts.append(f'<c r="{ref}"><v>{value!r}</v></c>')
+            else:
+                parts.append(f'<c r="{ref}" t="inlineStr"><is><t>'
+                             f'{xml_escape(str(value))}</t></is></c>')
+        parts.append('</row>')
+    parts.append('</sheetData></worksheet>')
+    return ''.join(parts)
+
+
+def export_xlsx(portfolio, prices, path='portfolio.xlsx'):
+    """Write history + report as a two-sheet Excel workbook.
+
+    Returns (history_rows, report_rows) excluding headers.
+    """
+    normalize_portfolio(portfolio)
+    sheets = [('History', _history_rows(portfolio)),
+              ('Report', _report_rows(portfolio, prices))]
+    content_types = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+                     '<Types xmlns="http://schemas.openxmlformats.org/'
+                     'package/2006/content-types">',
+                     '<Default Extension="rels" ContentType="application/'
+                     'vnd.openxmlformats-package.relationships+xml"/>',
+                     '<Default Extension="xml" ContentType="application/xml"/>',
+                     '<Override PartName="/xl/workbook.xml" ContentType='
+                     '"application/vnd.openxmlformats-officedocument.'
+                     'spreadsheetml.sheet.main+xml"/>']
+    for i in range(len(sheets)):
+        content_types.append(
+            f'<Override PartName="/xl/worksheets/sheet{i + 1}.xml" '
+            f'ContentType="application/vnd.openxmlformats-officedocument.'
+            f'spreadsheetml.worksheet+xml"/>')
+    content_types.append('</Types>')
+    rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/'
+            'package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.'
+            'org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>')
+    workbook_sheets = ''.join(
+        f'<sheet name="{xml_escape(name)}" sheetId="{i + 1}" '
+        f'r:id="rId{i + 1}"/>'
+        for i, (name, _rows) in enumerate(sheets))
+    workbook = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/'
+                'spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/'
+                f'2006/relationships"><sheets>{workbook_sheets}</sheets>'
+                '</workbook>')
+    workbook_rels = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+                     '<Relationships xmlns="http://schemas.openxmlformats.'
+                     'org/package/2006/relationships">']
+    for i in range(len(sheets)):
+        workbook_rels.append(
+            f'<Relationship Id="rId{i + 1}" Type="http://schemas.'
+            f'openxmlformats.org/officeDocument/2006/relationships/'
+            f'worksheet" Target="worksheets/sheet{i + 1}.xml"/>')
+    workbook_rels.append('</Relationships>')
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml', ''.join(content_types))
+        archive.writestr('_rels/.rels', rels)
+        archive.writestr('xl/workbook.xml', workbook)
+        archive.writestr('xl/_rels/workbook.xml.rels',
+                         ''.join(workbook_rels))
+        for i, (_name, rows) in enumerate(sheets):
+            archive.writestr(f'xl/worksheets/sheet{i + 1}.xml',
+                             _xlsx_sheet_xml(rows))
+    return len(sheets[0][1]) - 1, len(sheets[1][1]) - 1
+
+
+def sma(values, window, end):
+    """Simple moving average of values[end-window+1 .. end]."""
+    return sum(values[end - window + 1:end + 1]) / window
+
+
+def backtest_sma(closes, fast=24, slow=168, starting_cash=STARTING_CASH):
+    """Backtest an SMA-crossover strategy on hourly closing prices.
+
+    Go all-in when the fast average rises above the slow average, sell
+    everything when it falls back below. The simulated 0.26% fee
+    applies to every trade. Compared against buy-and-hold over the
+    same period (also with fees). Past performance, etc.
+    """
+    if fast < 1 or slow <= fast:
+        raise ValueError("Need 1 <= fast < slow (in hours).")
+    if len(closes) <= slow:
+        raise ValueError(f"Need more than {slow} hourly prices to backtest "
+                         f"a {fast}/{slow} crossover; got {len(closes)}.")
+    cash = starting_cash
+    coin = 0.0
+    trades = []
+    for i in range(slow - 1, len(closes)):
+        price = closes[i]
+        in_market_signal = sma(closes, fast, i) > sma(closes, slow, i)
+        if in_market_signal and cash > 0:
+            fee = cash * FEE_RATE
+            coin = (cash - fee) / price
+            trades.append({'index': i, 'action': 'buy', 'price': price,
+                           'fee': fee})
+            cash = 0.0
+        elif not in_market_signal and coin > 0:
+            gross = coin * price
+            fee = gross * FEE_RATE
+            cash = gross - fee
+            trades.append({'index': i, 'action': 'sell', 'price': price,
+                           'fee': fee})
+            coin = 0.0
+    final_value = cash + coin * closes[-1]
+    bh_coin = starting_cash * (1 - FEE_RATE) / closes[0]
+    buy_hold_value = bh_coin * closes[-1] * (1 - FEE_RATE)
+    return {
+        'starting_cash': starting_cash,
+        'final_value': final_value,
+        'return_pct': (final_value / starting_cash - 1) * 100,
+        'buy_hold_value': buy_hold_value,
+        'buy_hold_pct': (buy_hold_value / starting_cash - 1) * 100,
+        'trades': trades,
+        'still_holding': coin > 0,
+        'candles': len(closes),
+        'first_price': closes[0],
+        'last_price': closes[-1],
+        'fast': fast,
+        'slow': slow,
+    }
+
+
+def format_backtest(coin, result):
+    """Human-readable backtest summary lines (CLI and GUI share these)."""
+    days = result['candles'] / 24
+    lines = [
+        f"Backtest {coin}: {result['fast']}h/{result['slow']}h SMA crossover "
+        f"over {result['candles']} hourly candles (~{days:.0f} days)",
+        f"Price: {format_price(result['first_price'])} -> "
+        f"{format_price(result['last_price'])}",
+        f"Strategy: ${result['starting_cash']:,.2f} -> "
+        f"${result['final_value']:,.2f} ({result['return_pct']:+.2f}%) "
+        f"with {len(result['trades'])} trades"
+        + (" (still holding)" if result['still_holding'] else ""),
+        f"Buy & hold: ${result['starting_cash']:,.2f} -> "
+        f"${result['buy_hold_value']:,.2f} ({result['buy_hold_pct']:+.2f}%)",
+    ]
+    for trade in result['trades']:
+        lines.append(f"  candle {trade['index']:4}  {trade['action'].upper():4} "
+                     f"@ {format_price(trade['price'])} "
+                     f"(fee ${trade['fee']:,.2f})")
+    return lines
+
+
 def show_portfolio(portfolio):
     normalize_portfolio(portfolio)
     holdings = {coin: amt for coin, amt in portfolio['holdings'].items() if amt > 0}
@@ -1021,6 +1307,84 @@ def reset_coins_command(portfolio):
           f"{', '.join(coin_map)}")
 
 
+def allocation_command(portfolio):
+    coin_map = get_coins(portfolio)
+    try:
+        prices = {c: t['price'] for c, t in
+                  fetch_tickers(list(coin_map), coin_map).items()}
+    except (requests.exceptions.RequestException, KrakenError) as e:
+        print(f"Error fetching prices: {e}")
+        return
+    print("Allocation:")
+    for label, value, percent in allocation(portfolio, prices):
+        print(f"  {label:6} ${value:>10,.2f}  {percent:5.1f}%")
+
+
+def reset_command(portfolio, args):
+    if '--yes' not in args:
+        answer = input(f"Reset portfolio to ${STARTING_CASH:,} cash? "
+                       f"Holdings, history, orders, and alerts are erased "
+                       f"(your coin list is kept). Type 'yes' to confirm: ")
+        if answer.strip().lower() != 'yes':
+            print("Reset cancelled.")
+            return
+    reset_portfolio(portfolio)
+    save_portfolio(portfolio)
+    print(f"Portfolio reset: cash ${STARTING_CASH:,.2f}, no holdings, "
+          f"history cleared. Coin list kept ({len(get_coins(portfolio))} coins).")
+
+
+def export_command(portfolio, args):
+    what = args[0].lower() if args else 'all'
+    if what not in ('all', 'history', 'report', 'xlsx'):
+        print("Usage: python paper_trade.py export [history|report|xlsx|all]")
+        return
+    if what in ('all', 'history'):
+        count = export_history_csv(portfolio)
+        print(f"Wrote history.csv ({count} trades).")
+    if what in ('all', 'report', 'xlsx'):
+        coin_map = get_coins(portfolio)
+        try:
+            prices = {c: t['price'] for c, t in
+                      fetch_tickers(list(coin_map), coin_map).items()}
+        except (requests.exceptions.RequestException, KrakenError) as e:
+            print(f"Error fetching prices for report: {e}")
+            return
+        if what in ('all', 'report'):
+            count = export_report_csv(portfolio, prices)
+            print(f"Wrote report.csv ({count} coins).")
+        if what in ('all', 'xlsx'):
+            history_rows, report_rows = export_xlsx(portfolio, prices)
+            print(f"Wrote portfolio.xlsx (History sheet {history_rows} "
+                  f"trades, Report sheet {report_rows} coins).")
+
+
+def backtest_command(portfolio, args):
+    coin_map = get_coins(portfolio)
+    coin = default_coin(coin_map)
+    numbers = []
+    for arg in args:
+        if arg.upper() in coin_map:
+            coin = arg.upper()
+        else:
+            numbers.append(arg)
+    try:
+        fast = int(numbers[0]) if len(numbers) > 0 else 24
+        slow = int(numbers[1]) if len(numbers) > 1 else 168
+    except ValueError:
+        print("Usage: python paper_trade.py backtest [COIN] [fast_hours] [slow_hours]")
+        print("Example: python paper_trade.py backtest BTC 24 168")
+        return
+    try:
+        closes = fetch_ohlc(coin, coin_map=coin_map)
+        result = backtest_sma(closes, fast=fast, slow=slow)
+    except (requests.exceptions.RequestException, KrakenError, ValueError) as e:
+        print(f"Error: {e}")
+        return
+    for line in format_backtest(coin, result):
+        print(line)
+
+
 def main():
     portfolio = load_portfolio()
     save_portfolio(portfolio)
@@ -1062,6 +1426,14 @@ def main():
         remove_coin_command(portfolio, args)
     elif command == 'reset-coins':
         reset_coins_command(portfolio)
+    elif command == 'allocation':
+        allocation_command(portfolio)
+    elif command == 'reset':
+        reset_command(portfolio, args)
+    elif command == 'export':
+        export_command(portfolio, args)
+    elif command == 'backtest':
+        backtest_command(portfolio, args)
     elif command == 'price':
         coin_map = get_coins(portfolio)
         coin = args[0].upper() if args else default_coin(coin_map)
@@ -1090,7 +1462,9 @@ def main():
               "cancel-order <id> | alert [COIN] <above|below> <price> | "
               "alerts | delete-alert <id> | check | coins | "
               "add-coin <SYMBOL> [PAIR] | update-coin <SYMBOL> <PAIR> | "
-              "remove-coin <SYMBOL> | reset-coins]")
+              "remove-coin <SYMBOL> | reset-coins | allocation | "
+              "reset [--yes] | export [history|report|xlsx|all] | "
+              "backtest [COIN] [fast_hours] [slow_hours]]")
         print(f"Coins: {', '.join(get_coins(portfolio))}")
 
 
