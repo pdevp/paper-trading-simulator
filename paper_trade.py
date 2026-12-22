@@ -189,8 +189,24 @@ def format_price(price):
     return f"${price:,.8f}".rstrip('0')
 
 
+# Chart ranges: label -> (candle interval in minutes, points shown).
+# Finer candles for short ranges so the line actually moves intraday;
+# hourly for the week/month views. Kraken serves at most 720 candles.
+CHART_RANGES = {
+    '1H': (1, 60),     # 1-minute candles, last hour
+    '6H': (5, 72),     # 5-minute candles, last 6 hours
+    '24H': (15, 96),   # 15-minute candles, last day
+    '7D': (60, 168),   # hourly candles, last week
+    '30D': (60, 720),  # hourly candles, last month
+}
+
+
 def fetch_ohlc(coin, interval=60, coin_map=None):
-    """Hourly closing prices for a coin, oldest first (about 30 days)."""
+    """Closing prices for a coin, oldest first, one per candle.
+
+    interval is the candle size in minutes (1, 5, 15, 30, 60, ...);
+    Kraken returns at most the most recent 720 candles.
+    """
     pair, key = (coin_map or DEFAULT_COINS)[coin]
     response = requests.get(
         f'https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval}')

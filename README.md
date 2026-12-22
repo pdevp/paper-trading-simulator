@@ -153,8 +153,10 @@ A dark-themed Tkinter window with:
   Manage coins button opening the Coins tab
 - A target-price box with Limit Buy / Limit Sell and Alert Above /
   Alert Below buttons (limit orders use the amount box too)
-- A price chart for the selected coin, drawn from Kraken's hourly candles,
-  with 24H / 7D / 30D range buttons and high, low, and percent change
+- A price chart for the selected coin with 1H / 6H / 24H / 7D / 30D
+  range buttons (1-minute, 5-minute, 15-minute, then hourly candles),
+  high, low, and percent change; the current candle's point moves live
+  with the price stream
 - An allocation donut under the trade panel — cash vs each coin, with a
   percent legend, updated on every refresh
 - History, Report, Orders, Alerts, Coins, and Backtest tabs with a

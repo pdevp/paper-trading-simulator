@@ -12,7 +12,8 @@ try:
 except ImportError:
     websocket = None
 
-from paper_trade import (KrakenError, STARTING_CASH, add_coin, allocation,
+from paper_trade import (CHART_RANGES, KrakenError, STARTING_CASH,
+                         add_coin, allocation,
                          apply_buy, apply_sell, backtest_sma, build_report,
                          cancel_order, coin_stats, default_coin, delete_alert,
                          export_history_csv, export_report_csv, export_xlsx,
@@ -50,7 +51,7 @@ class PaperTradeApp:
         self.root.configure(bg=BG)
         self.prices = {}
         self.tickers = {}
-        self.chart_range = 168  # hours shown: 24, 168 (7d), 720 (30d)
+        self.chart_range = '7D'  # label into CHART_RANGES
         self.chart_cache = {}
         self.view = 'history'  # history | report | orders | alerts | coins | backtest
         self.backtest_lines = []
@@ -239,11 +240,11 @@ class PaperTradeApp:
                                     fg=FG, font=("Segoe UI", 12, "bold"))
         self.chart_title.pack(side='left')
         self.range_btns = {}
-        for label, hours in [('30D', 720), ('7D', 168), ('24H', 24)]:
+        for label in reversed(list(CHART_RANGES)):
             btn = tk.Button(chart_head, text=label, relief='flat',
-                            command=lambda h=hours: self.set_range(h))
+                            command=lambda label=label: self.set_range(label))
             btn.pack(side='right', padx=2)
-            self.range_btns[hours] = btn
+            self.range_btns[label] = btn
         self.chart = tk.Canvas(right, height=230, bg=PANEL,
                                highlightthickness=0)
         self.chart.pack(fill='x', pady=(4, 12))
@@ -586,14 +587,14 @@ class PaperTradeApp:
         if self.ws_app is not None and symbols != self.ws_symbols:
             self.ws_app.close()
 
-    def set_range(self, hours):
-        self.chart_range = hours
+    def set_range(self, label):
+        self.chart_range = label
         self.draw_chart()
 
     def draw_chart(self):
         coin = self.coin_var.get()
-        for hours, btn in self.range_btns.items():
-            btn.config(bg=ACCENT if hours == self.chart_range else PANEL, fg=FG)
+        for label, btn in self.range_btns.items():
+            btn.config(bg=ACCENT if label == self.chart_range else PANEL, fg=FG)
         self.chart_title.config(text=f"{coin} price chart")
         canvas = self.chart
         canvas.delete('all')
@@ -601,14 +602,17 @@ class PaperTradeApp:
         height = canvas.winfo_height()
         if width < 50:
             return
-        if coin not in self.chart_cache:
+        interval, points = CHART_RANGES[self.chart_range]
+        key = (coin, interval)
+        if key not in self.chart_cache:
             try:
-                self.chart_cache[coin] = fetch_ohlc(coin, coin_map=self.coin_map)
+                self.chart_cache[key] = fetch_ohlc(
+                    coin, interval=interval, coin_map=self.coin_map)
             except (requests.exceptions.RequestException, KrakenError, KeyError) as e:
                 canvas.create_text(width // 2, height // 2, fill=MUTED,
                                    text=f"Chart unavailable: {e}")
                 return
-        closes = self.chart_cache[coin][-self.chart_range:]
+        closes = self.chart_cache[key][-points:]
         if len(closes) < 2:
             return
         low, high = min(closes), max(closes)
@@ -711,10 +715,12 @@ class PaperTradeApp:
                 if coin in self.coin_map:
                     self.tickers[coin] = tick
                     self.prices[coin] = tick['price']
-                    # Move the chart's last (current-hour) point live.
-                    closes = self.chart_cache.get(coin)
-                    if closes:
-                        closes[-1] = tick['price']
+                    # Move the chart's last (current candle) point live,
+                    # in every cached interval for this coin.
+                    for (cached_coin, _interval), closes in \
+                            self.chart_cache.items():
+                        if cached_coin == coin and closes:
+                            closes[-1] = tick['price']
             portfolio = load_portfolio()
             events = process_orders_and_alerts(portfolio, self.prices)
             if events:

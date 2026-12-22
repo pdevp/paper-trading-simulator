@@ -522,3 +522,16 @@ class TestLiveStreamParsing(unittest.TestCase):
         self.assertEqual(pt.parse_ticker_message(ack), {})
         self.assertEqual(pt.parse_ticker_message(status), {})
         self.assertEqual(pt.parse_ticker_message('not json'), {})
+
+
+class TestChartRanges(unittest.TestCase):
+    def test_ranges_cover_span_with_valid_intervals(self):
+        # (interval minutes, points) must span the labelled window and
+        # stay within Kraken's 720-candle limit.
+        spans = {'1H': 60, '6H': 360, '24H': 1440, '7D': 10080,
+                 '30D': 43200}
+        self.assertEqual(set(pt.CHART_RANGES), set(spans))
+        for label, (interval, points) in pt.CHART_RANGES.items():
+            self.assertIn(interval, (1, 5, 15, 30, 60))
+            self.assertEqual(interval * points, spans[label])
+            self.assertLessEqual(points, 720)
