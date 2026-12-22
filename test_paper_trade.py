@@ -494,3 +494,31 @@ class PortfolioFileSafetyTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestLiveStreamParsing(unittest.TestCase):
+    def test_ws_symbol_uses_plain_names(self):
+        self.assertEqual(pt.ws_symbol('BTC'), 'BTC/USD')
+        self.assertEqual(pt.ws_symbol('DOGE'), 'DOGE/USD')
+        self.assertEqual(pt.ws_symbol('PEPE'), 'PEPE/USD')
+
+    def test_parse_ticker_snapshot_and_update(self):
+        snapshot = json.dumps({
+            'channel': 'ticker', 'type': 'snapshot',
+            'data': [{'symbol': 'BTC/USD', 'last': 44816.2,
+                      'change_pct': -2.23},
+                     {'symbol': 'SHIB/USD', 'last': 3.098e-06,
+                      'change_pct': 1.5}]})
+        updates = pt.parse_ticker_message(snapshot)
+        self.assertEqual(updates['BTC'],
+                         {'price': 44816.2, 'change_pct': -2.23})
+        self.assertEqual(updates['SHIB']['price'], 3.098e-06)
+
+    def test_parse_ignores_acks_status_and_garbage(self):
+        ack = {'method': 'subscribe', 'success': True,
+               'result': {'channel': 'ticker', 'symbol': 'BTC/USD'}}
+        status = {'channel': 'status', 'type': 'update',
+                  'data': [{'system': 'online'}]}
+        self.assertEqual(pt.parse_ticker_message(ack), {})
+        self.assertEqual(pt.parse_ticker_message(status), {})
+        self.assertEqual(pt.parse_ticker_message('not json'), {})

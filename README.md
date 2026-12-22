@@ -13,11 +13,14 @@ coin Kraken lists against USD can be traded, charted, and alerted on.
 ## Requirements
 
 - Python 3
-- The `requests` library:
+- The `requests` and `websocket-client` libraries:
 
 ```powershell
-pip install requests
+pip install -r requirements.txt
 ```
+
+(`websocket-client` powers the GUI's live price stream. Without it the
+GUI still works, falling back to refreshing prices every 30 seconds.)
 
 The GUI uses Tkinter, which ships with Python on Windows.
 
@@ -76,7 +79,8 @@ value while the order waits.
 
 There is no background process watching prices. Orders and alerts are
 checked when you run `check`, when you place a new order or alert, and
-every 30 seconds while the GUI is open. A limit order or alert whose
+while the GUI is open — on every tick of its live price stream (see
+below), with a 30-second refresh as fallback. A limit order or alert whose
 condition is already true when placed fills/triggers right away. Each
 alert fires once, then stays in the list marked as triggered until you
 delete it.
@@ -162,9 +166,13 @@ A dark-themed Tkinter window with:
   double-click a pending order to cancel it or an alert to delete it
 - Export (CSV + .xlsx) and Reset buttons in the header (Reset asks for
   confirmation and keeps your coin list)
-- Automatic price refresh every 30 seconds (plus a "Refresh now" button),
-  which also checks limit orders and price alerts and announces fills
-  and triggers in the status line
+- A live price stream over Kraken's public WebSocket feed: prices,
+  holdings, the allocation donut, and the chart's current point update
+  as trades happen, and limit orders/alerts are checked on every tick.
+  The status bar shows ● LIVE while connected and ○ polling if the
+  stream drops (it reconnects automatically, with the 30-second REST
+  refresh as fallback, plus a "Refresh now" button). Fills and alert
+  triggers are announced in the status line
 
 The GUI shares the same portfolio as the command line, so a trade made in
 one appears in the other's history.
@@ -198,7 +206,7 @@ python -m unittest test_paper_trade -v
 The tests cover trade fees, limit-order reservation/fill/cancel, price
 alerts, coin management (add/update/remove/reset and its safeguards),
 allocation, reset/export, the SMA backtest, the report math, atomic
-saves with backup recovery, and old
+saves with backup recovery, live-stream message parsing, and old
 portfolio files. They pass prices in directly
 or mock Kraken's replies, so they need no network and never touch your
 real `portfolio.json`.

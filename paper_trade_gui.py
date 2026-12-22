@@ -1,14 +1,24 @@
+import json
+import queue
+import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 import requests
+
+try:
+    import websocket  # websocket-client, for the live price stream
+except ImportError:
+    websocket = None
 
 from paper_trade import (KrakenError, STARTING_CASH, add_coin, allocation,
                          apply_buy, apply_sell, backtest_sma, build_report,
                          cancel_order, coin_stats, default_coin, delete_alert,
                          export_history_csv, export_report_csv, export_xlsx,
                          fetch_ohlc,
-                         fetch_price, fetch_tickers, format_alert,
+                         fetch_price, fetch_tickers, format_alert, WS_URL,
+                         parse_ticker_message, ws_symbol,
                          format_backtest, format_coin, format_order,
                          format_price, get_coins, load_portfolio, place_alert,
                          place_limit_order, process_orders_and_alerts,
@@ -27,7 +37,8 @@ ACCENT = "#7c6ff0"
 DONUT_COLORS = ["#7c6ff0", "#4ade80", "#fbbf24", "#38bdf8", "#f87171",
                 "#a78bfa", "#34d399", "#fb923c", "#94a3b8", "#f472b6"]
 
-REFRESH_MS = 30_000  # auto-refresh prices every 30 seconds
+REFRESH_MS = 30_000  # REST refresh / polling fallback every 30 seconds
+STREAM_DRAIN_MS = 250  # apply streamed ticks to the window 4x/second
 
 
 class PaperTradeApp:
@@ -44,6 +55,11 @@ class PaperTradeApp:
         self.view = 'history'  # history | report | orders | alerts | coins | backtest
         self.backtest_lines = []
         self.list_items = []  # (kind, id) per listbox line, for double-click
+        self.coin_map = {}
+        self.ws_queue = queue.Queue()  # ticks from the stream thread
+        self.ws_app = None
+        self.ws_live = False
+        self.ws_symbols = set()
 
         style = ttk.Style()
         style.theme_use('clam')
@@ -322,13 +338,20 @@ class PaperTradeApp:
         self.listbox.bind('<<ListboxSelect>>', self.on_list_select)
 
         # --- Status bar ---
-        self.status_label = tk.Label(root, text="", bg=BG, fg=MUTED,
+        status_frame = tk.Frame(root, bg=BG)
+        status_frame.grid(row=2, column=0, sticky='ew', padx=16,
+                          pady=(4, 10))
+        self.status_label = tk.Label(status_frame, text="", bg=BG, fg=MUTED,
                                      font=("Segoe UI", 10), anchor='w')
-        self.status_label.grid(row=2, column=0, sticky='ew', padx=16,
-                               pady=(4, 10))
+        self.status_label.pack(side='left', fill='x', expand=True)
+        self.live_label = tk.Label(status_frame, text="○ polling", bg=BG,
+                                   fg=MUTED, font=("Segoe UI", 10, "bold"))
+        self.live_label.pack(side='right')
 
         self.refresh()
         self.root.after(REFRESH_MS, self.auto_refresh)
+        self.start_stream()
+        self.root.after(STREAM_DRAIN_MS, self.drain_stream)
 
     # ---------- helpers ----------
 
@@ -549,13 +572,19 @@ class PaperTradeApp:
             events = process_orders_and_alerts(portfolio, self.prices)
             if events:
                 save_portfolio(portfolio)
-            self.set_status("Prices updated. Auto-refresh every 30s.")
+            self.set_status("Prices updated. " + ("Live stream connected." if self.ws_live else "Auto-refresh every 30s."))
         except (requests.exceptions.RequestException, KrakenError) as e:
             self.set_status(f"Error fetching prices: {e}", RED)
         self.show_portfolio(portfolio)
+        self.draw_chart()
         if events:
             self.root.bell()
             self.set_status('  '.join(events), GREEN)
+        # Coin list changed? Restart the stream so it subscribes to
+        # exactly the current coins (the thread reconnects itself).
+        symbols = {ws_symbol(c) for c in self.coin_map}
+        if self.ws_app is not None and symbols != self.ws_symbols:
+            self.ws_app.close()
 
     def set_range(self, hours):
         self.chart_range = hours
@@ -609,6 +638,93 @@ class PaperTradeApp:
         canvas.create_text(width - pad_x, height - 9, anchor='e', fill=FG,
                            font=("Segoe UI", 9),
                            text=f"Now {format_price(closes[-1])}")
+
+    # ---------- live price stream ----------
+
+    def start_stream(self):
+        """Open Kraken's public WebSocket ticker stream in a thread.
+
+        The thread only parses messages and drops them in a queue;
+        drain_stream() applies them on the Tk thread, since Tkinter
+        widgets must not be touched from other threads. If the
+        websocket-client package is missing or the connection drops,
+        the GUI simply keeps its 30-second REST polling, and the
+        thread retries with backoff until the stream is back.
+        """
+        if websocket is None:
+            self.live_label.config(text="○ polling (pip install "
+                                        "websocket-client for live)")
+            return
+        threading.Thread(target=self._stream_loop, daemon=True).start()
+
+    def _stream_loop(self):
+        backoff = 2
+        while True:
+            symbols = sorted(ws_symbol(c) for c in self.coin_map)
+            if not symbols:
+                time.sleep(1)
+                continue
+            self.ws_symbols = set(symbols)
+
+            def on_open(ws):
+                ws.send(json.dumps({
+                    "method": "subscribe",
+                    "params": {"channel": "ticker", "symbol": symbols}}))
+                self.ws_queue.put(('live', True))
+
+            def on_message(_ws, message):
+                updates = parse_ticker_message(message)
+                if updates:
+                    self.ws_queue.put(('ticks', updates))
+
+            def on_close(_ws, *_args):
+                self.ws_queue.put(('live', False))
+
+            self.ws_app = websocket.WebSocketApp(
+                WS_URL, on_open=on_open, on_message=on_message,
+                on_close=on_close, on_error=lambda _ws, _e: None)
+            try:
+                self.ws_app.run_forever(ping_interval=20, ping_timeout=10)
+            except Exception:
+                pass
+            self.ws_queue.put(('live', False))
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 30)
+
+    def drain_stream(self):
+        """Apply queued stream ticks: prices, orders/alerts, redraw."""
+        updates = {}
+        try:
+            while True:
+                kind, payload = self.ws_queue.get_nowait()
+                if kind == 'live':
+                    self.ws_live = payload
+                    self.live_label.config(
+                        text="● LIVE" if payload else "○ polling",
+                        fg=GREEN if payload else MUTED)
+                else:
+                    updates.update(payload)
+        except queue.Empty:
+            pass
+        if updates:
+            for coin, tick in updates.items():
+                if coin in self.coin_map:
+                    self.tickers[coin] = tick
+                    self.prices[coin] = tick['price']
+                    # Move the chart's last (current-hour) point live.
+                    closes = self.chart_cache.get(coin)
+                    if closes:
+                        closes[-1] = tick['price']
+            portfolio = load_portfolio()
+            events = process_orders_and_alerts(portfolio, self.prices)
+            if events:
+                save_portfolio(portfolio)
+            self.show_portfolio(portfolio)
+            self.draw_chart()
+            if events:
+                self.root.bell()
+                self.set_status('  '.join(events), GREEN)
+        self.root.after(STREAM_DRAIN_MS, self.drain_stream)
 
     def auto_refresh(self):
         self.refresh()

@@ -198,6 +198,46 @@ def fetch_ohlc(coin, interval=60, coin_map=None):
     return [float(candle[4]) for candle in candles]
 
 
+WS_URL = 'wss://ws.kraken.com/v2'
+
+
+def ws_symbol(coin):
+    """Kraken WebSocket v2 symbol for a coin, e.g. BTC -> 'BTC/USD'.
+
+    The stream uses plain names (BTC, DOGE), unlike the REST pairs
+    (XBTUSD, DOGEUSD with reply key XDGUSD), so this is just the coin
+    symbol plus /USD for every coin the simulator can hold.
+    """
+    return f"{coin}/USD"
+
+
+def parse_ticker_message(message):
+    """Parse one Kraken WebSocket v2 message into ticker updates.
+
+    Returns {coin: {'price': float, 'change_pct': float}} for ticker
+    snapshot/update messages, and {} for anything else (subscribe
+    acknowledgements, heartbeats, status notices), so the caller can
+    feed every raw message through it. Accepts the raw JSON string or
+    an already-decoded dict.
+    """
+    if isinstance(message, str):
+        try:
+            message = json.loads(message)
+        except ValueError:
+            return {}
+    if not isinstance(message, dict) or message.get('channel') != 'ticker':
+        return {}
+    updates = {}
+    for item in message.get('data') or []:
+        symbol = item.get('symbol', '')
+        if not symbol.endswith('/USD') or 'last' not in item:
+            continue
+        coin = symbol[:-len('/USD')]
+        updates[coin] = {'price': float(item['last']),
+                         'change_pct': float(item.get('change_pct', 0.0))}
+    return updates
+
+
 def coin_stats(portfolio):
     """Per-coin money in/out/fees from trade history."""
     stats = {}
