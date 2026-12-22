@@ -154,9 +154,11 @@ A dark-themed Tkinter window with:
 - A target-price box with Limit Buy / Limit Sell and Alert Above /
   Alert Below buttons (limit orders use the amount box too)
 - A price chart for the selected coin with 1H / 6H / 24H / 7D / 30D
-  range buttons (1-minute, 5-minute, 15-minute, then hourly candles),
-  high, low, and percent change; the current candle's point moves live
-  with the price stream
+  range buttons (1-minute, 5-minute, 15-minute, then hourly candles)
+  and a Line / Candles toggle — green/red candlesticks with wicks, or a
+  closing-price line (30D defaults to the line, since 720 candles merge
+  into a band). High, low, and percent change are shown, and the
+  current candle stretches live with the price stream
 - An allocation donut under the trade panel — cash vs each coin, with a
   percent legend, updated on every refresh
 - History, Report, Orders, Alerts, Coins, and Backtest tabs with a

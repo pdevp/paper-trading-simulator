@@ -17,7 +17,7 @@ from paper_trade import (CHART_RANGES, KrakenError, STARTING_CASH,
                          apply_buy, apply_sell, backtest_sma, build_report,
                          cancel_order, coin_stats, default_coin, delete_alert,
                          export_history_csv, export_report_csv, export_xlsx,
-                         fetch_ohlc,
+                         fetch_candles, fetch_ohlc,
                          fetch_price, fetch_tickers, format_alert, WS_URL,
                          parse_ticker_message, ws_symbol,
                          format_backtest, format_coin, format_order,
@@ -52,6 +52,7 @@ class PaperTradeApp:
         self.prices = {}
         self.tickers = {}
         self.chart_range = '7D'  # label into CHART_RANGES
+        self.chart_style = 'candles'  # 'candles' or 'line'
         self.chart_cache = {}
         self.view = 'history'  # history | report | orders | alerts | coins | backtest
         self.backtest_lines = []
@@ -245,6 +246,12 @@ class PaperTradeApp:
                             command=lambda label=label: self.set_range(label))
             btn.pack(side='right', padx=2)
             self.range_btns[label] = btn
+        self.style_btns = {}
+        for style, label in [('line', 'Line'), ('candles', 'Candles')]:
+            btn = tk.Button(chart_head, text=label, relief='flat',
+                            command=lambda style=style: self.set_style(style))
+            btn.pack(side='right', padx=2)
+            self.style_btns[style] = btn
         self.chart = tk.Canvas(right, height=230, bg=PANEL,
                                highlightthickness=0)
         self.chart.pack(fill='x', pady=(4, 12))
@@ -589,6 +596,13 @@ class PaperTradeApp:
 
     def set_range(self, label):
         self.chart_range = label
+        # 720 candles would merge into a solid band; default that one
+        # range to the line, the rest to candles. The toggle overrides.
+        self.chart_style = 'line' if label == '30D' else 'candles'
+        self.draw_chart()
+
+    def set_style(self, style):
+        self.chart_style = style
         self.draw_chart()
 
     def draw_chart(self):
@@ -602,33 +616,59 @@ class PaperTradeApp:
         height = canvas.winfo_height()
         if width < 50:
             return
-        interval, points = CHART_RANGES[self.chart_range]
+        for style, btn in self.style_btns.items():
+            btn.config(bg=ACCENT if style == self.chart_style else PANEL,
+                       fg=FG)
+        interval, count = CHART_RANGES[self.chart_range]
         key = (coin, interval)
         if key not in self.chart_cache:
             try:
-                self.chart_cache[key] = fetch_ohlc(
+                self.chart_cache[key] = fetch_candles(
                     coin, interval=interval, coin_map=self.coin_map)
             except (requests.exceptions.RequestException, KrakenError, KeyError) as e:
                 canvas.create_text(width // 2, height // 2, fill=MUTED,
                                    text=f"Chart unavailable: {e}")
                 return
-        closes = self.chart_cache[key][-points:]
-        if len(closes) < 2:
+        candles = self.chart_cache[key][-count:]
+        if len(candles) < 2:
             return
-        low, high = min(closes), max(closes)
+        closes = [c['close'] for c in candles]
+        low = min(c['low'] for c in candles)
+        high = max(c['high'] for c in candles)
         span = (high - low) or 1
         pad_x, pad_top, pad_bottom = 8, 18, 18
-        points = []
-        for i, close in enumerate(closes):
-            x = pad_x + i * (width - 2 * pad_x) / (len(closes) - 1)
-            y = pad_top + (high - close) / span * (height - pad_top - pad_bottom)
-            points.extend([x, y])
+        plot_w = width - 2 * pad_x
+        plot_h = height - pad_top - pad_bottom
+
+        def y_of(price):
+            return pad_top + (high - price) / span * plot_h
+
         color = GREEN if closes[-1] >= closes[0] else RED
-        # filled area under the line
-        area = points + [width - pad_x, height - pad_bottom,
-                         pad_x, height - pad_bottom]
-        canvas.create_polygon(area, fill="#2e2e4a", outline="")
-        canvas.create_line(points, fill=color, width=2, smooth=True)
+        if self.chart_style == 'candles':
+            slot = plot_w / len(candles)
+            body_w = max(1.0, slot * 0.65)
+            for i, candle in enumerate(candles):
+                x = pad_x + (i + 0.5) * slot
+                up = candle['close'] >= candle['open']
+                c = GREEN if up else RED
+                # wick: low to high; body: open to close
+                canvas.create_line(x, y_of(candle['high']),
+                                   x, y_of(candle['low']), fill=c)
+                top = y_of(max(candle['open'], candle['close']))
+                bottom = y_of(min(candle['open'], candle['close']))
+                canvas.create_rectangle(
+                    x - body_w / 2, top, x + body_w / 2,
+                    max(bottom, top + 1), fill=c, outline='')
+        else:
+            points = []
+            for i, close in enumerate(closes):
+                x = pad_x + i * plot_w / (len(closes) - 1)
+                points.extend([x, y_of(close)])
+            # filled area under the line
+            area = points + [width - pad_x, height - pad_bottom,
+                             pad_x, height - pad_bottom]
+            canvas.create_polygon(area, fill="#2e2e4a", outline="")
+            canvas.create_line(points, fill=color, width=2, smooth=True)
         change = (closes[-1] - closes[0]) / closes[0] * 100
         canvas.create_text(pad_x, 9, anchor='w', fill=MUTED,
                            font=("Segoe UI", 9),
@@ -715,12 +755,15 @@ class PaperTradeApp:
                 if coin in self.coin_map:
                     self.tickers[coin] = tick
                     self.prices[coin] = tick['price']
-                    # Move the chart's last (current candle) point live,
-                    # in every cached interval for this coin.
-                    for (cached_coin, _interval), closes in \
+                    # Stretch the current candle live in every cached
+                    # interval: close follows the tick, wick extends.
+                    for (cached_coin, _interval), candles in \
                             self.chart_cache.items():
-                        if cached_coin == coin and closes:
-                            closes[-1] = tick['price']
+                        if cached_coin == coin and candles:
+                            last = candles[-1]
+                            last['close'] = tick['price']
+                            last['high'] = max(last['high'], tick['price'])
+                            last['low'] = min(last['low'], tick['price'])
             portfolio = load_portfolio()
             events = process_orders_and_alerts(portfolio, self.prices)
             if events:

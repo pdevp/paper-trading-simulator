@@ -201,17 +201,24 @@ CHART_RANGES = {
 }
 
 
-def fetch_ohlc(coin, interval=60, coin_map=None):
-    """Closing prices for a coin, oldest first, one per candle.
+def fetch_candles(coin, interval=60, coin_map=None):
+    """Full OHLC candles for a coin, oldest first.
 
-    interval is the candle size in minutes (1, 5, 15, 30, 60, ...);
-    Kraken returns at most the most recent 720 candles.
+    Each candle is {'open', 'high', 'low', 'close'} floats. interval
+    is the candle size in minutes (1, 5, 15, 30, 60, ...); Kraken
+    returns at most the most recent 720 candles.
     """
     pair, key = (coin_map or DEFAULT_COINS)[coin]
     response = requests.get(
         f'https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval}')
     candles = _kraken_result(response.json())[key]
-    return [float(candle[4]) for candle in candles]
+    return [{'open': float(c[1]), 'high': float(c[2]),
+             'low': float(c[3]), 'close': float(c[4])} for c in candles]
+
+
+def fetch_ohlc(coin, interval=60, coin_map=None):
+    """Closing prices for a coin, oldest first, one per candle."""
+    return [c['close'] for c in fetch_candles(coin, interval, coin_map)]
 
 
 WS_URL = 'wss://ws.kraken.com/v2'

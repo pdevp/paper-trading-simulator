@@ -535,3 +535,20 @@ class TestChartRanges(unittest.TestCase):
             self.assertIn(interval, (1, 5, 15, 30, 60))
             self.assertEqual(interval * points, spans[label])
             self.assertLessEqual(points, 720)
+
+
+class TestFetchCandles(unittest.TestCase):
+    def test_parses_ohlc_and_closes(self):
+        payload = {'error': [], 'result': {'XXBTZUSD': [
+            [1700000000, '100.0', '110.0', '90.0', '105.0', '102', '1.5', 10],
+            [1700003600, '105.0', '108.0', '95.0', '97.0', '100', '2.0', 12],
+        ], 'last': 1700003600}}
+        response = Mock()
+        response.json.return_value = payload
+        with patch.object(pt.requests, 'get', return_value=response) as get:
+            candles = pt.fetch_candles('BTC', interval=1)
+            closes = pt.fetch_ohlc('BTC', interval=1)
+        self.assertIn('interval=1', get.call_args[0][0])
+        self.assertEqual(candles[0], {'open': 100.0, 'high': 110.0,
+                                      'low': 90.0, 'close': 105.0})
+        self.assertEqual(closes, [105.0, 97.0])
