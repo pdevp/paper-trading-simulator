@@ -13,19 +13,22 @@ except ImportError:
     websocket = None
 
 from paper_trade import (CHART_RANGES, KrakenError, STARTING_CASH,
-                         add_coin, allocation,
-                         apply_buy, apply_sell, backtest_sma, build_report,
-                         cancel_order, coin_stats, default_coin, delete_alert,
+                         add_coin, allocation, avg_cost,
+                         apply_buy, apply_sell, backtest_rsi, backtest_sma,
+                         build_report, cancel_order, coin_stats,
+                         default_coin, delete_alert, ema_series,
                          export_history_csv, export_report_csv, export_xlsx,
                          fetch_candles, fetch_ohlc,
                          fetch_price, fetch_tickers, format_alert, WS_URL,
                          parse_ticker_message, ws_symbol,
                          format_backtest, format_coin, format_order,
-                         format_price, get_coins, load_portfolio, place_alert,
-                         place_limit_order, process_orders_and_alerts,
-                         remove_coin, reserved_amount, reserved_cash,
-                         reset_coins, reset_portfolio, resolve_coin_pair,
-                         save_portfolio, update_coin)
+                         format_price, format_sweep, get_coins, load_portfolio,
+                         place_alert, place_limit_order,
+                         place_protective_order, process_orders_and_alerts,
+                         record_value_snapshot, remove_coin, reserved_amount,
+                         reserved_cash, reset_coins, reset_portfolio,
+                         resolve_coin_pair, save_portfolio, sma_series,
+                         sweep_sma, update_coin)
 
 # Dark theme palette
 BG = "#1e1e2e"
@@ -35,6 +38,11 @@ MUTED = "#9a9ab0"
 GREEN = "#4ade80"
 RED = "#f87171"
 ACCENT = "#7c6ff0"
+SMA_COLOR = "#fbbf24"   # amber
+EMA_COLOR = "#38bdf8"   # sky
+COST_COLOR = "#f472b6"  # pink, average-cost line
+VOL_UP = "#2f7d4f"      # muted green volume bars
+VOL_DOWN = "#8a3a3a"    # muted red volume bars
 DONUT_COLORS = ["#7c6ff0", "#4ade80", "#fbbf24", "#38bdf8", "#f87171",
                 "#a78bfa", "#34d399", "#fb923c", "#94a3b8", "#f472b6"]
 
@@ -53,7 +61,11 @@ class PaperTradeApp:
         self.tickers = {}
         self.chart_range = '7D'  # label into CHART_RANGES
         self.chart_style = 'candles'  # 'candles' or 'line'
+        self.show_sma = True
+        self.show_ema = True
+        self.show_volume = True
         self.chart_cache = {}
+        self._chart_view = None  # geometry of last draw, for crosshair
         self.view = 'history'  # history | report | orders | alerts | coins | backtest
         self.backtest_lines = []
         self.list_items = []  # (kind, id) per listbox line, for double-click
@@ -133,9 +145,9 @@ class PaperTradeApp:
                                   height=5)
         self.table.tag_configure('up', foreground=GREEN)
         self.table.tag_configure('down', foreground=RED)
-        for col, title, width in [('coin', 'Coin', 62), ('amount', 'Amount', 132),
-                                  ('price', 'Price', 104), ('change', '24h', 76),
-                                  ('value', 'Value', 96), ('pl', 'P/L', 96)]:
+        for col, title, width in [('coin', 'Coin', 58), ('amount', 'Amount', 118),
+                                  ('price', 'Price', 98), ('change', '24h', 70),
+                                  ('value', 'Value', 88), ('pl', 'P/L', 84)]:
             self.table.heading(col, text=title)
             self.table.column(col, width=width, minwidth=width,
                               anchor='e' if col != 'coin' else 'w')
@@ -192,7 +204,8 @@ class PaperTradeApp:
                                               padx=(4, 0))
         # Limit orders + price alerts share one target-price box.
         # Limit Buy/Sell use the $ amount above; alerts only use the target.
-        tk.Label(inner, text="Limit orders & price alerts", bg=PANEL,
+        tk.Label(inner, text="Limit & protective orders, price alerts",
+                 bg=PANEL,
                  fg=MUTED, font=("Segoe UI", 10, "bold")).grid(
                      row=3, column=0, columnspan=2, sticky='w', pady=(14, 6))
         target_row = tk.Frame(inner, bg=PANEL)
@@ -217,6 +230,23 @@ class PaperTradeApp:
                       pady=4).grid(row=0, column=col, sticky='ew',
                                    padx=(0 if col == 0 else 3,
                                          0 if col == 3 else 3))
+        # Protective sells share the amount + target boxes; Trail %
+        # reads the target as a percent drop from the peak.
+        protective_row = tk.Frame(inner, bg=PANEL)
+        protective_row.grid(row=6, column=0, columnspan=2, sticky='ew',
+                            pady=(6, 0))
+        for col in range(3):
+            protective_row.grid_columnconfigure(col, weight=1)
+        for col, (text, kind) in enumerate([
+                ('Stop Loss', 'stop_loss'),
+                ('Take Profit', 'take_profit'),
+                ('Trail %', 'trailing_stop')]):
+            tk.Button(protective_row, text=text, bg=BG, fg=FG,
+                      font=("Segoe UI", 10, "bold"), relief='flat', pady=4,
+                      command=lambda kind=kind: self.protective_order(kind)
+                      ).grid(row=0, column=col, sticky='ew',
+                             padx=(0 if col == 0 else 3,
+                                   0 if col == 2 else 3))
 
         # --- Left: allocation donut ---
         tk.Label(left, text="Allocation", bg=BG, fg=FG,
@@ -252,10 +282,24 @@ class PaperTradeApp:
                             command=lambda style=style: self.set_style(style))
             btn.pack(side='right', padx=2)
             self.style_btns[style] = btn
+        indicator_row = tk.Frame(right, bg=BG)
+        indicator_row.pack(fill='x', pady=(2, 0))
+        self.indicator_btns = {}
+        for key, label in [('volume', 'Vol'), ('ema', 'EMA 50'),
+                           ('sma', 'SMA 20')]:
+            btn = tk.Button(indicator_row, text=label, relief='flat',
+                            font=("Segoe UI", 9),
+                            command=lambda key=key: self.toggle_indicator(key))
+            btn.pack(side='right', padx=2)
+            self.indicator_btns[key] = btn
+        tk.Label(indicator_row, text="Indicators:", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 9)).pack(side='right', padx=(0, 4))
         self.chart = tk.Canvas(right, height=320, bg=PANEL,
                                highlightthickness=0)
         self.chart.pack(fill='both', expand=True, pady=(4, 12))
         self.chart.bind('<Configure>', lambda _e: self.draw_chart())
+        self.chart.bind('<Motion>', self.chart_crosshair)
+        self.chart.bind('<Leave>', lambda _e: self.chart.delete('crosshair'))
 
         # --- Right: tabbed list ---
         toggle = tk.Frame(right, bg=BG)
@@ -277,7 +321,10 @@ class PaperTradeApp:
         self.coins_btn.pack(side='left', padx=(0, 4))
         self.backtest_btn = tk.Button(toggle, text="Backtest", relief='flat',
                                       command=lambda: self.set_view('backtest'))
-        self.backtest_btn.pack(side='left')
+        self.backtest_btn.pack(side='left', padx=(0, 4))
+        self.value_btn = tk.Button(toggle, text="Value", relief='flat',
+                                   command=lambda: self.set_view('value'))
+        self.value_btn.pack(side='left')
 
         # Coin management form, shown only in the Coins view. Add/update
         # verify the pair with Kraken before saving; pair may be blank
@@ -310,7 +357,7 @@ class PaperTradeApp:
         self.backtest_form = tk.Frame(right, bg=PANEL)
         bt_inner = tk.Frame(self.backtest_form, bg=PANEL)
         bt_inner.pack(pady=8)
-        tk.Label(bt_inner, text="SMA crossover (selected coin):", bg=PANEL,
+        tk.Label(bt_inner, text="Backtest (selected coin):", bg=PANEL,
                  fg=FG, font=("Segoe UI", 10)).pack(side='left', padx=4)
         tk.Label(bt_inner, text="Fast (h)", bg=PANEL, fg=FG,
                  font=("Segoe UI", 10)).pack(side='left', padx=4)
@@ -326,9 +373,15 @@ class PaperTradeApp:
                                       insertbackground=FG)
         self.bt_slow_entry.insert(0, '168')
         self.bt_slow_entry.pack(side='left', padx=4)
-        tk.Button(bt_inner, text="Run", command=self.gui_backtest,
+        tk.Button(bt_inner, text="Run SMA", command=self.gui_backtest,
                   bg=ACCENT, fg=FG, font=("Segoe UI", 10, "bold"),
                   relief='flat', padx=8).pack(side='left', padx=4)
+        tk.Button(bt_inner, text="RSI", command=self.gui_backtest_rsi,
+                  bg=BG, fg=FG, font=("Segoe UI", 10, "bold"),
+                  relief='flat', padx=8).pack(side='left', padx=2)
+        tk.Button(bt_inner, text="Sweep", command=self.gui_backtest_sweep,
+                  bg=BG, fg=FG, font=("Segoe UI", 10, "bold"),
+                  relief='flat', padx=8).pack(side='left', padx=2)
 
         list_frame = tk.Frame(right, bg=BG)
         self.list_frame = list_frame
@@ -344,6 +397,11 @@ class PaperTradeApp:
         self.listbox.bind('<Double-Button-1>', self.on_list_double_click)
         # Clicking a coin in the Coins view fills the management form.
         self.listbox.bind('<<ListboxSelect>>', self.on_list_select)
+
+        # Portfolio value chart, swapped in for the list in Value view.
+        self.value_canvas = tk.Canvas(right, bg=PANEL, highlightthickness=0)
+        self.value_canvas.bind('<Configure>',
+                               lambda _e: self.draw_value_chart())
 
         # --- Status bar ---
         status_frame = tk.Frame(root, bg=BG)
@@ -372,6 +430,14 @@ class PaperTradeApp:
 
     def set_view(self, view):
         self.view = view
+        # Value view swaps the listbox for a value-history canvas.
+        if view == 'value':
+            self.list_frame.pack_forget()
+            self.value_canvas.pack(fill='both', expand=True, pady=(6, 4))
+        else:
+            self.value_canvas.pack_forget()
+            if not self.list_frame.winfo_ismapped():
+                self.list_frame.pack(fill='both', expand=True, pady=(6, 4))
         if view == 'coins':
             self.coin_form.pack(fill='x', pady=(8, 0),
                                 before=self.list_frame)
@@ -469,10 +535,14 @@ class PaperTradeApp:
                           ('orders', self.orders_btn),
                           ('alerts', self.alerts_btn),
                           ('coins', self.coins_btn),
-                          ('backtest', self.backtest_btn)]:
+                          ('backtest', self.backtest_btn),
+                          ('value', self.value_btn)]:
             btn.config(bg=ACCENT if self.view == view else PANEL, fg=FG)
         self.listbox.delete(0, tk.END)
         self.list_items = []
+        if self.view == 'value':
+            self.draw_value_chart(portfolio)
+            return
         if self.view == 'report':
             prices = {c: self.prices[c] for c in get_coins(portfolio) if c in self.prices}
             for line in build_report(portfolio, prices):
@@ -482,8 +552,9 @@ class PaperTradeApp:
         if self.view == 'orders':
             orders = portfolio.get('orders', [])
             if not orders:
-                self.listbox.insert(tk.END, "No limit orders yet. "
-                                    "Set a target price and click Limit Buy/Sell.")
+                self.listbox.insert(tk.END, "No orders yet. Set an amount "
+                                    "and target, then click Limit Buy/Sell, "
+                                    "Stop Loss, Take Profit, or Trail %.")
                 self.list_items.append(None)
                 return
             for order in orders:
@@ -505,10 +576,13 @@ class PaperTradeApp:
             return
         if self.view == 'backtest':
             lines = self.backtest_lines or [
-                "Pick a coin in the trade panel, set fast/slow hours,",
-                "and click Run backtest. Strategy: all-in when the fast",
-                "average is above the slow, sell when it drops below.",
-                "Compared against buy & hold, fees included."]
+                "Pick a coin in the trade panel, then:",
+                "Run SMA: all-in when the fast average is above the slow,",
+                "sell when it drops below (set fast/slow hours first).",
+                "RSI: buy when RSI < 30, sell when RSI > 70.",
+                "Sweep: rank every fast/slow SMA combination.",
+                "All compared against buy & hold, fees included, with",
+                "max drawdown and Sharpe ratio."]
             for line in lines:
                 self.listbox.insert(tk.END, line)
                 self.list_items.append(None)
@@ -531,7 +605,8 @@ class PaperTradeApp:
             amount = trade.get('amount', trade.get('btc', 0))
             fee = trade.get('fee', 0)
             fee_text = f"  (fee ${fee:,.2f})" if fee else ""
-            source_text = "  [limit]" if trade.get('source') == 'limit' else ""
+            source = trade.get('source', 'market')
+            source_text = f"  [{source}]" if source != 'market' else ""
             self.listbox.insert(
                 tk.END,
                 f"{trade['time']}  {trade['type'].upper():4}  "
@@ -578,7 +653,8 @@ class PaperTradeApp:
             # The GUI is the engine: every refresh checks limit orders
             # and price alerts against the fresh prices.
             events = process_orders_and_alerts(portfolio, self.prices)
-            if events:
+            snapshot = record_value_snapshot(portfolio, self.prices)
+            if events or snapshot:
                 save_portfolio(portfolio)
             self.set_status("Prices updated. " + ("Live stream connected." if self.ws_live else "Auto-refresh every 30s."))
         except (requests.exceptions.RequestException, KrakenError) as e:
@@ -605,20 +681,34 @@ class PaperTradeApp:
         self.chart_style = style
         self.draw_chart()
 
+    def toggle_indicator(self, key):
+        if key == 'sma':
+            self.show_sma = not self.show_sma
+        elif key == 'ema':
+            self.show_ema = not self.show_ema
+        else:
+            self.show_volume = not self.show_volume
+        self.draw_chart()
+
     def draw_chart(self):
         coin = self.coin_var.get()
         for label, btn in self.range_btns.items():
             btn.config(bg=ACCENT if label == self.chart_range else PANEL, fg=FG)
+        for style, btn in self.style_btns.items():
+            btn.config(bg=ACCENT if style == self.chart_style else PANEL,
+                       fg=FG)
+        for key, btn in self.indicator_btns.items():
+            shown = {'sma': self.show_sma, 'ema': self.show_ema,
+                     'volume': self.show_volume}[key]
+            btn.config(bg=ACCENT if shown else PANEL, fg=FG)
         self.chart_title.config(text=f"{coin} price chart")
         canvas = self.chart
         canvas.delete('all')
+        self._chart_view = None
         width = canvas.winfo_width()
         height = canvas.winfo_height()
         if width < 50:
             return
-        for style, btn in self.style_btns.items():
-            btn.config(bg=ACCENT if style == self.chart_style else PANEL,
-                       fg=FG)
         interval, count = CHART_RANGES[self.chart_range]
         key = (coin, interval)
         if key not in self.chart_cache:
@@ -629,9 +719,11 @@ class PaperTradeApp:
                 canvas.create_text(width // 2, height // 2, fill=MUTED,
                                    text=f"Chart unavailable: {e}")
                 return
-        candles = self.chart_cache[key][-count:]
+        all_candles = self.chart_cache[key]
+        candles = all_candles[-count:]
         if len(candles) < 2:
             return
+        offset = len(all_candles) - len(candles)
         closes = [c['close'] for c in candles]
         low = min(c['low'] for c in candles)
         high = max(c['high'] for c in candles)
@@ -643,12 +735,39 @@ class PaperTradeApp:
         def y_of(price):
             return pad_top + (high - price) / span * plot_h
 
+        def x_of(i):
+            if self.chart_style == 'candles':
+                return pad_x + (i + 0.5) * plot_w / len(candles)
+            return pad_x + i * plot_w / (len(candles) - 1)
+
+        self._chart_view = {'candles': candles, 'x_of': x_of,
+                            'pad_top': pad_top,
+                            'bottom': height - pad_bottom}
         color = GREEN if closes[-1] >= closes[0] else RED
+
+        # Volume bars in the bottom ~18% of the plot, behind the price.
+        if self.show_volume:
+            volumes = [c.get('volume', 0.0) for c in candles]
+            max_volume = max(volumes) or 1.0
+            vol_h = plot_h * 0.18
+            base = height - pad_bottom
+            slot = plot_w / len(candles)
+            bar_w = max(1.0, slot * 0.65)
+            for i, candle in enumerate(candles):
+                bar = volumes[i] / max_volume * vol_h
+                if bar < 1:
+                    continue
+                up = candle['close'] >= candle['open']
+                canvas.create_rectangle(
+                    x_of(i) - bar_w / 2, base - bar,
+                    x_of(i) + bar_w / 2, base,
+                    fill=VOL_UP if up else VOL_DOWN, outline='')
+
         if self.chart_style == 'candles':
             slot = plot_w / len(candles)
             body_w = max(1.0, slot * 0.65)
             for i, candle in enumerate(candles):
-                x = pad_x + (i + 0.5) * slot
+                x = x_of(i)
                 up = candle['close'] >= candle['open']
                 c = GREEN if up else RED
                 # wick: low to high; body: open to close
@@ -662,13 +781,49 @@ class PaperTradeApp:
         else:
             points = []
             for i, close in enumerate(closes):
-                x = pad_x + i * plot_w / (len(closes) - 1)
-                points.extend([x, y_of(close)])
+                points.extend([x_of(i), y_of(close)])
             # filled area under the line
             area = points + [width - pad_x, height - pad_bottom,
                              pad_x, height - pad_bottom]
             canvas.create_polygon(area, fill="#2e2e4a", outline="")
             canvas.create_line(points, fill=color, width=2, smooth=True)
+
+        # Indicator overlays. Series are computed over the full cached
+        # history so the visible window starts already warmed up.
+        all_closes = [c['close'] for c in all_candles]
+        legend_x = pad_x + 150
+        for shown, series, line_color, label in [
+                (self.show_sma, sma_series(all_closes, 20), SMA_COLOR,
+                 'SMA 20'),
+                (self.show_ema, ema_series(all_closes, 50), EMA_COLOR,
+                 'EMA 50')]:
+            if not shown:
+                continue
+            points = []
+            for i in range(len(candles)):
+                value = series[offset + i]
+                if value is not None and low <= value <= high:
+                    points.extend([x_of(i), y_of(value)])
+                elif points:
+                    if len(points) >= 4:
+                        canvas.create_line(points, fill=line_color, width=1)
+                    points = []
+            if len(points) >= 4:
+                canvas.create_line(points, fill=line_color, width=1)
+            canvas.create_text(legend_x, 9, anchor='w', fill=line_color,
+                               font=("Segoe UI", 9, "bold"), text=label)
+            legend_x += 58
+
+        # Dashed line at average cost, when this coin is held.
+        cost = avg_cost(load_portfolio(), coin)
+        if cost is not None and low <= cost <= high:
+            y = y_of(cost)
+            canvas.create_line(pad_x, y, width - pad_x, y,
+                               fill=COST_COLOR, dash=(5, 4), width=1)
+            canvas.create_text(width - pad_x, y - 8, anchor='e',
+                               fill=COST_COLOR, font=("Segoe UI", 9, "bold"),
+                               text=f"Avg cost {format_price(cost)}")
+
         change = (closes[-1] - closes[0]) / closes[0] * 100
         canvas.create_text(pad_x, 9, anchor='w', fill=MUTED,
                            font=("Segoe UI", 9),
@@ -682,6 +837,97 @@ class PaperTradeApp:
         canvas.create_text(width - pad_x, height - 9, anchor='e', fill=FG,
                            font=("Segoe UI", 9),
                            text=f"Now {format_price(closes[-1])}")
+
+    def chart_crosshair(self, event):
+        """Vertical line + OHLC readout for the hovered candle."""
+        view = self._chart_view
+        canvas = self.chart
+        canvas.delete('crosshair')
+        if not view:
+            return
+        candles = view['candles']
+        x_of = view['x_of']
+        index = min(range(len(candles)),
+                    key=lambda i: abs(x_of(i) - event.x))
+        candle = candles[index]
+        x = x_of(index)
+        canvas.create_line(x, view['pad_top'], x, view['bottom'],
+                           fill=MUTED, dash=(3, 3), tags='crosshair')
+        volume = candle.get('volume', 0.0)
+        vol_text = (f"{volume:,.0f}" if volume >= 1
+                    else f"{volume:.4f}".rstrip('0'))
+        text = (f"O {format_price(candle['open'])}  "
+                f"H {format_price(candle['high'])}  "
+                f"L {format_price(candle['low'])}  "
+                f"C {format_price(candle['close'])}  Vol {vol_text}")
+        # Readout box along the top, flipped near the right edge.
+        width = canvas.winfo_width()
+        anchor = 'nw' if x < width * 0.55 else 'ne'
+        text_x = x + 8 if anchor == 'nw' else x - 8
+        item = canvas.create_text(text_x, view['pad_top'] + 4, anchor=anchor,
+                                  fill=FG, font=("Consolas", 9), text=text,
+                                  tags='crosshair')
+        box = canvas.bbox(item)
+        if box:
+            if box[0] < 6:
+                canvas.move(item, 6 - box[0], 0)
+            elif box[2] > width - 6:
+                canvas.move(item, width - 6 - box[2], 0)
+            box = canvas.bbox(item)
+            rect = canvas.create_rectangle(
+                box[0] - 4, box[1] - 2, box[2] + 4, box[3] + 2,
+                fill=BG, outline=MUTED, tags='crosshair')
+            canvas.tag_lower(rect, item)
+
+    def draw_value_chart(self, portfolio=None):
+        """Line chart of recorded portfolio value snapshots."""
+        canvas = self.value_canvas
+        canvas.delete('all')
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
+        if width < 50 or height < 50:
+            return
+        portfolio = portfolio or load_portfolio()
+        history = portfolio.get('value_history', [])
+        if len(history) < 2:
+            canvas.create_text(
+                width // 2, height // 2, fill=MUTED, justify='center',
+                font=("Segoe UI", 11),
+                text="Not enough value snapshots yet.\n"
+                     "One is recorded every 5 minutes while the GUI runs, "
+                     "and after each trade.")
+            return
+        values = [snap['value'] for snap in history]
+        low, high = min(values), max(values)
+        span = (high - low) or 1
+        pad_x, pad_top, pad_bottom = 10, 22, 22
+        plot_w = width - 2 * pad_x
+        plot_h = height - pad_top - pad_bottom
+        points = []
+        for i, value in enumerate(values):
+            x = pad_x + i * plot_w / (len(values) - 1)
+            y = pad_top + (high - value) / span * plot_h
+            points.extend([x, y])
+        color = GREEN if values[-1] >= values[0] else RED
+        area = points + [width - pad_x, height - pad_bottom,
+                         pad_x, height - pad_bottom]
+        canvas.create_polygon(area, fill="#2e2e4a", outline="")
+        canvas.create_line(points, fill=color, width=2, smooth=True)
+        change = values[-1] - values[0]
+        percent = change / values[0] * 100 if values[0] else 0.0
+        canvas.create_text(pad_x, 11, anchor='w', fill=FG,
+                           font=("Segoe UI", 10, "bold"),
+                           text=f"Portfolio value  ({len(values)} snapshots)")
+        canvas.create_text(width - pad_x, 11, anchor='e', fill=color,
+                           font=("Segoe UI", 10, "bold"),
+                           text=f"{change:+,.2f} ({percent:+.2f}%)")
+        canvas.create_text(pad_x, height - 11, anchor='w', fill=MUTED,
+                           font=("Segoe UI", 9),
+                           text=f"Low ${low:,.2f}   {history[0]['time']}")
+        canvas.create_text(width - pad_x, height - 11, anchor='e', fill=FG,
+                           font=("Segoe UI", 9),
+                           text=f"Now ${values[-1]:,.2f}   "
+                                f"High ${high:,.2f}")
 
     # ---------- live price stream ----------
 
@@ -767,6 +1013,8 @@ class PaperTradeApp:
             portfolio = load_portfolio()
             events = process_orders_and_alerts(portfolio, self.prices)
             if events:
+                record_value_snapshot(portfolio, self.prices,
+                                      min_interval_seconds=0)
                 save_portfolio(portfolio)
             self.show_portfolio(portfolio)
             self.draw_chart()
@@ -794,7 +1042,7 @@ class PaperTradeApp:
     def read_target(self):
         text = self.target_entry.get().strip()
         try:
-            target = float(text)
+            target = float(text.rstrip('%'))
         except ValueError:
             self.set_status(f"Error: target '{text}' is not a number.", RED)
             return None
@@ -823,6 +1071,7 @@ class PaperTradeApp:
         except ValueError as e:
             self.set_status(f"Error: {e}", RED)
             return
+        record_value_snapshot(portfolio, self.prices, min_interval_seconds=0)
         save_portfolio(portfolio)
         self.show_portfolio(portfolio)
         self.set_status(f"Bought {amount:.8f} {coin} for ${dollars:,.2f} "
@@ -845,6 +1094,7 @@ class PaperTradeApp:
         except ValueError as e:
             self.set_status(f"Error: {e}", RED)
             return
+        record_value_snapshot(portfolio, self.prices, min_interval_seconds=0)
         save_portfolio(portfolio)
         self.show_portfolio(portfolio)
         self.set_status(f"Sold {amount:.8f} {coin} for ${dollars:,.2f} "
@@ -901,6 +1151,37 @@ class PaperTradeApp:
                             f"{format_price(target)}. Double-click it in "
                             f"Alerts to delete.", GREEN)
 
+    def protective_order(self, kind):
+        dollars = self.read_amount()
+        target = self.read_target()
+        if dollars is None or target is None:
+            return
+        coin = self.coin_var.get()
+        portfolio = load_portfolio()
+        try:
+            order = place_protective_order(
+                portfolio, kind, coin, dollars, target,
+                current_price=self.prices.get(coin))
+        except ValueError as e:
+            self.set_status(f"Error: {e}", RED)
+            return
+        # Fill right away if the condition is already met.
+        events = process_orders_and_alerts(portfolio, self.prices)
+        save_portfolio(portfolio)
+        self.view = 'orders'
+        self.show_portfolio(portfolio)
+        if events:
+            self.root.bell()
+            self.set_status('  '.join(events), GREEN)
+        else:
+            label = {'stop_loss': 'stop-loss',
+                     'take_profit': 'take-profit',
+                     'trailing_stop': 'trailing stop'}[kind]
+            self.set_status(
+                f"Placed {label} #{order['id']}: ${dollars:,.2f} {coin} "
+                f"({order['reserved_amount']:.8f} {coin} reserved). "
+                f"Double-click it in Orders to cancel.", GREEN)
+
     # ---------- coin management ----------
 
     def rebuild_coin_menu(self):
@@ -944,7 +1225,7 @@ class PaperTradeApp:
                                   cy + radius, start=start, extent=extent,
                                   fill=color, outline=PANEL, width=2)
             start += extent
-            legend.append(f"{label:6} {percent:5.1f}%  ${value:,.0f}")
+            legend.append(f"{label:5}{percent:5.1f}% ${value:,.0f}")
         inner = radius * 0.58
         canvas.create_oval(cx - inner, cy - inner, cx + inner, cy + inner,
                            fill=PANEL, outline=PANEL)
@@ -1000,6 +1281,37 @@ class PaperTradeApp:
         self.set_status(f"Backtest done: {coin} {fast}h/{slow}h "
                         f"{result['return_pct']:+.2f}% vs buy & hold "
                         f"{result['buy_hold_pct']:+.2f}%.", GREEN)
+
+    def gui_backtest_rsi(self):
+        coin = self.coin_var.get()
+        try:
+            closes = fetch_ohlc(coin, coin_map=self.coin_map)
+            result = backtest_rsi(closes)
+        except (requests.exceptions.RequestException, KrakenError,
+                ValueError) as e:
+            self.set_status(f"Backtest failed: {e}", RED)
+            return
+        self.backtest_lines = format_backtest(coin, result)
+        self.show_list(load_portfolio())
+        self.set_status(f"RSI backtest done: {coin} "
+                        f"{result['return_pct']:+.2f}% vs buy & hold "
+                        f"{result['buy_hold_pct']:+.2f}%.", GREEN)
+
+    def gui_backtest_sweep(self):
+        coin = self.coin_var.get()
+        try:
+            closes = fetch_ohlc(coin, coin_map=self.coin_map)
+            results = sweep_sma(closes)
+        except (requests.exceptions.RequestException, KrakenError,
+                ValueError) as e:
+            self.set_status(f"Sweep failed: {e}", RED)
+            return
+        self.backtest_lines = format_sweep(coin, results)
+        self.show_list(load_portfolio())
+        if results:
+            fast, slow, return_pct, _trades = results[0]
+            self.set_status(f"Sweep done: best {coin} combo {fast}h/{slow}h "
+                            f"at {return_pct:+.2f}%.", GREEN)
 
     def on_list_select(self, _event):
         """Clicking a coin in the Coins view fills the management form."""

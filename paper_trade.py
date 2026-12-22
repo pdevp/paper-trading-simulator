@@ -1,5 +1,6 @@
 import csv
 import json
+import math
 import os
 import shutil
 import zipfile
@@ -75,6 +76,8 @@ def normalize_portfolio(portfolio):
     portfolio.setdefault('history', [])
     portfolio.setdefault('orders', [])
     portfolio.setdefault('alerts', [])
+    portfolio.setdefault('value_history', [])
+    portfolio.setdefault('cost', {})
     if not portfolio.get('coins'):
         portfolio['coins'] = default_coins_json()
     if 'next_order_id' not in portfolio:
@@ -204,7 +207,8 @@ CHART_RANGES = {
 def fetch_candles(coin, interval=60, coin_map=None):
     """Full OHLC candles for a coin, oldest first.
 
-    Each candle is {'open', 'high', 'low', 'close'} floats. interval
+    Each candle is {'open', 'high', 'low', 'close', 'volume'} floats.
+    interval
     is the candle size in minutes (1, 5, 15, 30, 60, ...); Kraken
     returns at most the most recent 720 candles.
     """
@@ -213,12 +217,88 @@ def fetch_candles(coin, interval=60, coin_map=None):
         f'https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval}')
     candles = _kraken_result(response.json())[key]
     return [{'open': float(c[1]), 'high': float(c[2]),
-             'low': float(c[3]), 'close': float(c[4])} for c in candles]
+             'low': float(c[3]), 'close': float(c[4]),
+             'volume': float(c[6]) if len(c) > 6 else 0.0}
+            for c in candles]
 
 
 def fetch_ohlc(coin, interval=60, coin_map=None):
     """Closing prices for a coin, oldest first, one per candle."""
     return [c['close'] for c in fetch_candles(coin, interval, coin_map)]
+
+
+# ---------- chart indicators ----------
+
+def sma_series(closes, window):
+    """Simple moving average aligned with `closes`.
+
+    Returns a list the same length as closes, with None where the
+    window is not yet full (the first window-1 entries).
+    """
+    if window < 1:
+        raise ValueError("SMA window must be at least 1.")
+    series = [None] * len(closes)
+    running = 0.0
+    for i, close in enumerate(closes):
+        running += close
+        if i >= window:
+            running -= closes[i - window]
+        if i >= window - 1:
+            series[i] = running / window
+    return series
+
+
+def ema_series(closes, window):
+    """Exponential moving average aligned with `closes` (None warm-up).
+
+    Seeded with the SMA of the first `window` closes, then smoothed
+    with k = 2 / (window + 1), the standard charting definition.
+    """
+    if window < 1:
+        raise ValueError("EMA window must be at least 1.")
+    series = [None] * len(closes)
+    if len(closes) < window:
+        return series
+    ema = sum(closes[:window]) / window
+    series[window - 1] = ema
+    k = 2 / (window + 1)
+    for i in range(window, len(closes)):
+        ema = closes[i] * k + ema * (1 - k)
+        series[i] = ema
+    return series
+
+
+def avg_cost(portfolio, coin):
+    """Average cost per coin for the current position, or None.
+
+    Derived by replaying trade history: buys add their dollars to the
+    cost basis, sells remove basis in proportion to the amount sold.
+    Falls back to a stored portfolio['cost'][coin] total if present.
+    Reserved coin (pending sell orders) still counts as held.
+    """
+    normalize_portfolio(portfolio)
+    held = (portfolio['holdings'].get(coin, 0)
+            + reserved_amount(portfolio, coin))
+    if held <= 0:
+        return None
+    amount = 0.0
+    basis = 0.0
+    for trade in portfolio.get('history', []):
+        if trade.get('coin', 'BTC') != coin:
+            continue
+        traded = trade.get('amount', trade.get('btc', 0))
+        if trade['type'] == 'buy':
+            amount += traded
+            basis += trade['dollars']
+        elif amount > 0:
+            basis -= basis * min(traded, amount) / amount
+            amount -= traded
+    if amount > 1e-12 and basis > 0:
+        return basis / amount
+    stored = portfolio.get('cost', {}).get(coin)
+    if stored:
+        return stored / held
+    return None
 
 
 WS_URL = 'wss://ws.kraken.com/v2'
@@ -378,6 +458,7 @@ def place_limit_order(portfolio, kind, coin, dollars, limit_price):
     order = {
         'id': portfolio['next_order_id'],
         'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'kind': 'limit',
         'type': kind,
         'coin': coin,
         'dollars': round(dollars, 2),
@@ -404,8 +485,74 @@ def place_limit_order(portfolio, kind, coin, dollars, limit_price):
     return order
 
 
+PROTECTIVE_KINDS = ('stop_loss', 'take_profit', 'trailing_stop')
+
+
+def place_protective_order(portfolio, kind, coin, dollars, trigger,
+                           current_price=None):
+    """Place a protective sell order, reserving the coin up front.
+
+    kind is 'stop_loss' (sell when price <= trigger), 'take_profit'
+    (sell when price >= trigger), or 'trailing_stop' (sell when the
+    price falls `trigger` percent below its peak since placement).
+    For stop-loss/take-profit, trigger is a price and the reserved
+    coin is dollars/trigger. For a trailing stop, trigger is a
+    percent (5 means 5%) and the reserved coin is dollars/current
+    price; pass current_price so the peak and reservation start now.
+    Without current_price both start at the first processed price.
+    At fill time the sale is capped at the reserved coin's value, so
+    a gap through a stop-loss sells the reserved coin for whatever
+    it is then worth rather than failing.
+    """
+    normalize_portfolio(portfolio)
+    if kind not in PROTECTIVE_KINDS:
+        raise ValueError(f"Protective order kind must be one of "
+                         f"{', '.join(PROTECTIVE_KINDS)}.")
+    coin_map = get_coins(portfolio)
+    if coin not in coin_map:
+        raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(coin_map)}")
+    if dollars <= 0:
+        raise ValueError("Order amount must be more than $0.")
+    if trigger <= 0:
+        raise ValueError("Trigger must be more than $0.")
+    if kind == 'trailing_stop' and trigger >= 100:
+        raise ValueError("Trailing stop percent must be under 100.")
+    if current_price is not None and current_price <= 0:
+        raise ValueError("Current price must be more than $0.")
+    order = {
+        'id': portfolio['next_order_id'],
+        'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'kind': kind,
+        'type': 'sell',
+        'coin': coin,
+        'dollars': round(dollars, 2),
+        'reserved_amount': 0.0,
+        'status': 'pending',
+    }
+    if kind == 'trailing_stop':
+        order['trail_percent'] = trigger
+        order['peak_price'] = current_price
+        reference = current_price
+    else:
+        order['trigger_price'] = trigger
+        order['limit_price'] = trigger  # kept for older display code
+        reference = trigger
+    if reference is not None:
+        needed = dollars / reference
+        held = portfolio['holdings'].get(coin, 0)
+        if needed > held + 1e-12:
+            raise ValueError(
+                f"Not enough {coin}. This order needs {needed:.8f} {coin} "
+                f"set aside but you hold {held:.8f}.")
+        portfolio['holdings'][coin] = held - needed
+        order['reserved_amount'] = needed
+    portfolio['next_order_id'] += 1
+    portfolio['orders'].append(order)
+    return order
+
+
 def cancel_order(portfolio, order_id):
-    """Cancel a pending limit order and return its reserved cash/coin."""
+    """Cancel a pending order and return its reserved cash/coin."""
     normalize_portfolio(portfolio)
     for order in portfolio['orders']:
         if order.get('id') == order_id:
@@ -421,51 +568,103 @@ def cancel_order(portfolio, order_id):
                     + order.get('reserved_amount', 0.0))
             order['status'] = 'cancelled'
             return order
-    raise ValueError(f"No limit order #{order_id}.")
+    raise ValueError(f"No order #{order_id}.")
 
 
 def format_order(order):
-    direction = '<=' if order['type'] == 'buy' else '>='
-    line = (f"#{order['id']}  {order['status'].upper():9}  "
-            f"LIMIT {order['type'].upper()} ${order['dollars']:,.2f} "
-            f"{order['coin']} when price {direction} "
-            f"{format_price(order['limit_price'])}  (placed {order['time']})")
+    kind = order.get('kind', 'limit')
+    head = f"#{order['id']}  {order['status'].upper():9}  "
+    tail = f"  (placed {order['time']})"
+    if kind == 'stop_loss':
+        line = (head + f"STOP-LOSS SELL ${order['dollars']:,.2f} "
+                f"{order['coin']} when price <= "
+                f"{format_price(order['trigger_price'])}" + tail)
+    elif kind == 'take_profit':
+        line = (head + f"TAKE-PROFIT SELL ${order['dollars']:,.2f} "
+                f"{order['coin']} when price >= "
+                f"{format_price(order['trigger_price'])}" + tail)
+    elif kind == 'trailing_stop':
+        peak = order.get('peak_price')
+        peak_text = (f", peak {format_price(peak)}, triggers at "
+                     f"{format_price(peak * (1 - order['trail_percent'] / 100))}"
+                     if peak else ", peak not set yet")
+        line = (head + f"TRAILING STOP SELL ${order['dollars']:,.2f} "
+                f"{order['coin']} on a {order['trail_percent']:g}% drop"
+                f"{peak_text}" + tail)
+    else:
+        direction = '<=' if order['type'] == 'buy' else '>='
+        line = (head + f"LIMIT {order['type'].upper()} "
+                f"${order['dollars']:,.2f} {order['coin']} when price "
+                f"{direction} {format_price(order['limit_price'])}" + tail)
     if order.get('status') == 'filled':
         line += f"  filled at {format_price(order['fill_price'])}"
     return line
 
 
 def process_orders(portfolio, prices):
-    """Fill pending limit orders whose price condition is met.
+    """Fill pending orders whose price condition is met.
 
-    `prices` maps coin -> current price. Returns a list of event strings.
+    `prices` maps coin -> current price. Limit orders fill at the
+    market price; protective orders (stop-loss / take-profit /
+    trailing stop) sell up to their dollar amount, capped at the
+    reserved coin's current value. Returns event strings.
     """
     events = []
+    labels = {'limit': 'Limit order', 'stop_loss': 'Stop-loss',
+              'take_profit': 'Take-profit',
+              'trailing_stop': 'Trailing stop'}
     for order in pending_orders(portfolio):
         coin = order['coin']
         if coin not in prices:
             continue
         price = prices[coin]
-        triggered = (price <= order['limit_price'] if order['type'] == 'buy'
-                     else price >= order['limit_price'])
+        kind = order.get('kind', 'limit')
+        if kind == 'trailing_stop':
+            if order.get('peak_price') is None:
+                # No price was known at placement: start the peak and
+                # reserve the coin now.
+                needed = order['dollars'] / price
+                held = portfolio['holdings'].get(coin, 0)
+                if needed > held + 1e-12:
+                    order['status'] = 'cancelled'
+                    events.append(
+                        f"Trailing stop #{order['id']} cancelled: not "
+                        f"enough {coin} to reserve ({held:.8f} held).")
+                    continue
+                portfolio['holdings'][coin] = held - needed
+                order['reserved_amount'] = needed
+                order['peak_price'] = price
+                continue
+            order['peak_price'] = max(order['peak_price'], price)
+            triggered = price <= order['peak_price'] * (
+                1 - order['trail_percent'] / 100)
+        elif kind == 'stop_loss':
+            triggered = price <= order['trigger_price']
+        elif kind == 'take_profit':
+            triggered = price >= order['trigger_price']
+        else:
+            triggered = (price <= order['limit_price']
+                         if order['type'] == 'buy'
+                         else price >= order['limit_price'])
         if not triggered:
             continue
-        if order['type'] == 'buy':
+        if kind == 'limit' and order['type'] == 'buy':
             amount, fee = apply_buy(portfolio, coin, order['dollars'], price,
                                     reserved=True, source='limit')
             verb = 'Bought'
+            dollars = order['dollars']
         else:
-            amount, fee = apply_sell(
-                portfolio, coin, order['dollars'], price,
-                reserved_amount=order.get('reserved_amount', 0.0),
-                source='limit')
+            reserved = order.get('reserved_amount', 0.0)
+            dollars = min(order['dollars'], reserved * price)
+            amount, fee = apply_sell(portfolio, coin, dollars, price,
+                                     reserved_amount=reserved, source=kind)
             verb = 'Sold'
         order['status'] = 'filled'
         order['fill_price'] = price
         order['filled_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         events.append(
-            f"Limit order #{order['id']} filled: {verb} {amount:.8f} {coin} "
-            f"for ${order['dollars']:,.2f} at {format_price(price)} "
+            f"{labels[kind]} #{order['id']} filled: {verb} {amount:.8f} "
+            f"{coin} for ${dollars:,.2f} at {format_price(price)} "
             f"(fee ${fee:,.2f}).")
     return events
 
@@ -744,6 +943,81 @@ def parse_alert_args(args, coin_map=None):
     return coin, args[0].lower(), target_price
 
 
+def parse_protective_args(args, command, coin_map=None):
+    coin_map = coin_map or DEFAULT_COINS
+    """Parse 'stop-loss ETH 100 3000' -> (coin, dollars, trigger).
+
+    The coin is optional (BTC default). For trailing-stop the trigger
+    is a percent and may carry a % sign: 'trailing-stop ETH 100 5%'.
+    Returns None after printing an error.
+    """
+    trigger_name = 'percent' if command == 'trailing-stop' else 'price'
+    usage = (f"Usage: python paper_trade.py {command} [COIN] "
+             f"<dollars> <{trigger_name}>")
+    coin = default_coin(coin_map)
+    if args and args[0].upper() in coin_map:
+        coin = args[0].upper()
+        args = args[1:]
+    if len(args) != 2:
+        print(usage)
+        print(f"Coins: {', '.join(coin_map)}")
+        return None
+    try:
+        dollars = float(args[0])
+        trigger = float(args[1].rstrip('%'))
+    except ValueError:
+        print(f"Error: dollars and {trigger_name} must be numbers.")
+        return None
+    if dollars <= 0 or trigger <= 0:
+        print(f"Error: dollars and {trigger_name} must be more than $0.")
+        return None
+    if command == 'trailing-stop' and trigger >= 100:
+        print("Error: trailing stop percent must be under 100.")
+        return None
+    return coin, dollars, trigger
+
+
+# ---------- portfolio value history ----------
+
+def total_value(portfolio, prices):
+    """Cash + reserved cash + holdings + reserved coin, at `prices`."""
+    normalize_portfolio(portfolio)
+    total = portfolio['cash'] + reserved_cash(portfolio)
+    coins = set(portfolio['holdings']) | {
+        o['coin'] for o in pending_orders(portfolio) if o['type'] == 'sell'}
+    for coin in coins:
+        amount = (portfolio['holdings'].get(coin, 0)
+                  + reserved_amount(portfolio, coin))
+        total += amount * prices.get(coin, 0.0)
+    return total
+
+
+def record_value_snapshot(portfolio, prices, now=None,
+                          min_interval_seconds=300):
+    """Append a total-value snapshot, throttled to one per interval.
+
+    Returns the snapshot dict, or None if the last snapshot is too
+    recent. History is capped at 2000 entries (oldest dropped), which
+    at one per 5 minutes covers about a week of GUI uptime.
+    """
+    normalize_portfolio(portfolio)
+    now = now or datetime.now()
+    history = portfolio['value_history']
+    if history:
+        try:
+            last = datetime.strptime(history[-1]['time'],
+                                     '%Y-%m-%d %H:%M:%S')
+        except (KeyError, ValueError):
+            last = None
+        if last and (now - last).total_seconds() < min_interval_seconds:
+            return None
+    snapshot = {'time': now.strftime('%Y-%m-%d %H:%M:%S'),
+                'value': round(total_value(portfolio, prices), 2)}
+    history.append(snapshot)
+    del history[:-2000]
+    return snapshot
+
+
 # ---------- allocation, reset, export, backtesting ----------
 
 def allocation(portfolio, prices):
@@ -776,6 +1050,7 @@ def reset_portfolio(portfolio):
     portfolio.clear()
     portfolio.update({'cash': STARTING_CASH, 'holdings': {}, 'cost': {},
                       'history': [], 'orders': [], 'alerts': [],
+                      'value_history': [],
                       'next_order_id': 1, 'next_alert_id': 1})
     if coins:
         portfolio['coins'] = coins
@@ -953,6 +1228,106 @@ def sma(values, window, end):
     return sum(values[end - window + 1:end + 1]) / window
 
 
+def rsi_series(closes, period=14):
+    """Relative Strength Index aligned with `closes` (None warm-up).
+
+    Wilder's smoothing: average gain/loss over the first `period`
+    changes, then each step blends in 1/period of the new change.
+    """
+    if period < 1:
+        raise ValueError("RSI period must be at least 1.")
+    series = [None] * len(closes)
+    if len(closes) <= period:
+        return series
+    gains = losses = 0.0
+    for i in range(1, period + 1):
+        change = closes[i] - closes[i - 1]
+        gains += max(change, 0.0)
+        losses += max(-change, 0.0)
+    avg_gain, avg_loss = gains / period, losses / period
+
+    def rsi():
+        if avg_loss == 0:
+            return 100.0 if avg_gain > 0 else 50.0
+        return 100 - 100 / (1 + avg_gain / avg_loss)
+
+    series[period] = rsi()
+    for i in range(period + 1, len(closes)):
+        change = closes[i] - closes[i - 1]
+        avg_gain = (avg_gain * (period - 1) + max(change, 0.0)) / period
+        avg_loss = (avg_loss * (period - 1) + max(-change, 0.0)) / period
+        series[i] = rsi()
+    return series
+
+
+def _run_backtest(closes, signals, start_index, strategy,
+                  starting_cash=STARTING_CASH, extra=None):
+    """Shared backtest engine.
+
+    signals[i] is True (want to hold), False (want cash), or None
+    (no opinion yet). All-in/all-out, 0.26% fee per trade, compared
+    against buy-and-hold. Also tracks the hourly equity curve for
+    max drawdown and an annualized Sharpe ratio (hourly returns,
+    sqrt(24*365) scaling, risk-free rate taken as zero).
+    """
+    cash = starting_cash
+    coin = 0.0
+    trades = []
+    equity = []
+    for i, price in enumerate(closes):
+        if i >= start_index and signals[i] is not None:
+            if signals[i] and cash > 0:
+                fee = cash * FEE_RATE
+                coin = (cash - fee) / price
+                trades.append({'index': i, 'action': 'buy',
+                               'price': price, 'fee': fee})
+                cash = 0.0
+            elif not signals[i] and coin > 0:
+                gross = coin * price
+                fee = gross * FEE_RATE
+                cash = gross - fee
+                trades.append({'index': i, 'action': 'sell',
+                               'price': price, 'fee': fee})
+                coin = 0.0
+        equity.append(cash + coin * price)
+    final_value = equity[-1]
+    bh_coin = starting_cash * (1 - FEE_RATE) / closes[0]
+    buy_hold_value = bh_coin * closes[-1] * (1 - FEE_RATE)
+    peak = equity[0]
+    max_drawdown = 0.0
+    for value in equity:
+        peak = max(peak, value)
+        if peak > 0:
+            max_drawdown = max(max_drawdown, (peak - value) / peak * 100)
+    returns = [(equity[i] / equity[i - 1] - 1)
+               for i in range(1, len(equity)) if equity[i - 1] > 0]
+    sharpe = 0.0
+    if len(returns) > 1:
+        mean = sum(returns) / len(returns)
+        variance = sum((r - mean) ** 2 for r in returns) / (len(returns) - 1)
+        stdev = math.sqrt(variance)
+        if stdev > 0:
+            sharpe = mean / stdev * math.sqrt(24 * 365)
+    result = {
+        'strategy': strategy,
+        'starting_cash': starting_cash,
+        'final_value': final_value,
+        'return_pct': (final_value / starting_cash - 1) * 100,
+        'buy_hold_value': buy_hold_value,
+        'buy_hold_pct': (buy_hold_value / starting_cash - 1) * 100,
+        'trades': trades,
+        'still_holding': coin > 0,
+        'candles': len(closes),
+        'first_price': closes[0],
+        'last_price': closes[-1],
+        'max_drawdown_pct': max_drawdown,
+        'sharpe': sharpe,
+    }
+    if extra:
+        result.update(extra)
+    return result
+
+
 def backtest_sma(closes, fast=24, slow=168, starting_cash=STARTING_CASH):
     """Backtest an SMA-crossover strategy on hourly closing prices.
 
@@ -966,49 +1341,73 @@ def backtest_sma(closes, fast=24, slow=168, starting_cash=STARTING_CASH):
     if len(closes) <= slow:
         raise ValueError(f"Need more than {slow} hourly prices to backtest "
                          f"a {fast}/{slow} crossover; got {len(closes)}.")
-    cash = starting_cash
-    coin = 0.0
-    trades = []
-    for i in range(slow - 1, len(closes)):
-        price = closes[i]
-        in_market_signal = sma(closes, fast, i) > sma(closes, slow, i)
-        if in_market_signal and cash > 0:
-            fee = cash * FEE_RATE
-            coin = (cash - fee) / price
-            trades.append({'index': i, 'action': 'buy', 'price': price,
-                           'fee': fee})
-            cash = 0.0
-        elif not in_market_signal and coin > 0:
-            gross = coin * price
-            fee = gross * FEE_RATE
-            cash = gross - fee
-            trades.append({'index': i, 'action': 'sell', 'price': price,
-                           'fee': fee})
-            coin = 0.0
-    final_value = cash + coin * closes[-1]
-    bh_coin = starting_cash * (1 - FEE_RATE) / closes[0]
-    buy_hold_value = bh_coin * closes[-1] * (1 - FEE_RATE)
-    return {
-        'starting_cash': starting_cash,
-        'final_value': final_value,
-        'return_pct': (final_value / starting_cash - 1) * 100,
-        'buy_hold_value': buy_hold_value,
-        'buy_hold_pct': (buy_hold_value / starting_cash - 1) * 100,
-        'trades': trades,
-        'still_holding': coin > 0,
-        'candles': len(closes),
-        'first_price': closes[0],
-        'last_price': closes[-1],
-        'fast': fast,
-        'slow': slow,
-    }
+    fast_series = sma_series(closes, fast)
+    slow_series = sma_series(closes, slow)
+    signals = [None if slow_series[i] is None
+               else fast_series[i] > slow_series[i]
+               for i in range(len(closes))]
+    return _run_backtest(closes, signals, slow - 1,
+                         f"{fast}h/{slow}h SMA crossover",
+                         starting_cash, {'fast': fast, 'slow': slow})
+
+
+def backtest_rsi(closes, period=14, oversold=30, overbought=70,
+                 starting_cash=STARTING_CASH):
+    """Backtest an RSI mean-reversion strategy on hourly closes.
+
+    Buy all-in when RSI drops below `oversold`, sell everything when
+    it rises above `overbought`; otherwise keep the current position.
+    """
+    if not 0 < oversold < overbought < 100:
+        raise ValueError("Need 0 < oversold < overbought < 100.")
+    if len(closes) <= period:
+        raise ValueError(f"Need more than {period} hourly prices to "
+                         f"backtest RSI; got {len(closes)}.")
+    rsi = rsi_series(closes, period)
+    signals = []
+    holding = False
+    for value in rsi:
+        if value is None:
+            signals.append(None)
+            continue
+        if value < oversold:
+            holding = True
+        elif value > overbought:
+            holding = False
+        signals.append(holding)
+    return _run_backtest(
+        closes, signals, period,
+        f"RSI {period} (buy < {oversold:g}, sell > {overbought:g})",
+        starting_cash,
+        {'period': period, 'oversold': oversold, 'overbought': overbought})
+
+
+def sweep_sma(closes, fasts=(6, 12, 24, 48), slows=(72, 168, 336)):
+    """Try every fast/slow SMA combo; return results best first.
+
+    Each entry is (fast, slow, return_pct, trade_count). Invalid
+    combos (fast >= slow, or not enough candles) are skipped.
+    """
+    results = []
+    for fast in fasts:
+        for slow in slows:
+            try:
+                result = backtest_sma(closes, fast=fast, slow=slow)
+            except ValueError:
+                continue
+            results.append((fast, slow, result['return_pct'],
+                            len(result['trades'])))
+    results.sort(key=lambda item: item[2], reverse=True)
+    return results
 
 
 def format_backtest(coin, result):
     """Human-readable backtest summary lines (CLI and GUI share these)."""
     days = result['candles'] / 24
+    strategy = result.get('strategy') or (
+        f"{result.get('fast')}h/{result.get('slow')}h SMA crossover")
     lines = [
-        f"Backtest {coin}: {result['fast']}h/{result['slow']}h SMA crossover "
+        f"Backtest {coin}: {strategy} "
         f"over {result['candles']} hourly candles (~{days:.0f} days)",
         f"Price: {format_price(result['first_price'])} -> "
         f"{format_price(result['last_price'])}",
@@ -1016,6 +1415,8 @@ def format_backtest(coin, result):
         f"${result['final_value']:,.2f} ({result['return_pct']:+.2f}%) "
         f"with {len(result['trades'])} trades"
         + (" (still holding)" if result['still_holding'] else ""),
+        f"Max drawdown: {result.get('max_drawdown_pct', 0):.2f}%   "
+        f"Sharpe (annualized): {result.get('sharpe', 0):.2f}",
         f"Buy & hold: ${result['starting_cash']:,.2f} -> "
         f"${result['buy_hold_value']:,.2f} ({result['buy_hold_pct']:+.2f}%)",
     ]
@@ -1023,6 +1424,19 @@ def format_backtest(coin, result):
         lines.append(f"  candle {trade['index']:4}  {trade['action'].upper():4} "
                      f"@ {format_price(trade['price'])} "
                      f"(fee ${trade['fee']:,.2f})")
+    return lines
+
+
+def format_sweep(coin, results):
+    """Ranked SMA sweep lines (CLI and GUI share these)."""
+    if not results:
+        return [f"SMA sweep {coin}: no valid fast/slow combinations "
+                f"for the available candles."]
+    lines = [f"SMA sweep {coin}: fast/slow hours ranked by return "
+             f"(fees included, buy & hold is the yardstick)"]
+    for rank, (fast, slow, return_pct, trades) in enumerate(results, 1):
+        lines.append(f"  {rank:2}. {fast:3}h/{slow:3}h  "
+                     f"{return_pct:+7.2f}%  ({trades} trades)")
     return lines
 
 
@@ -1121,7 +1535,8 @@ def show_history(portfolio):
         amount = trade.get('amount', trade.get('btc', 0))
         fee = trade.get('fee', 0)
         fee_text = f"  (fee ${fee:,.2f})" if fee else ""
-        source_text = "  [limit]" if trade.get('source') == 'limit' else ""
+        source = trade.get('source', 'market')
+        source_text = f"  [{source}]" if source != 'market' else ""
         print(f"{trade['time']}  {trade['type'].upper():4}  ${trade['dollars']:,.2f}  {amount:.8f} {coin} @ {format_price(trade['price'])}{fee_text}{source_text}")
 
 
@@ -1241,7 +1656,7 @@ def limit_command(portfolio, args):
 def show_orders(portfolio):
     normalize_portfolio(portfolio)
     if not portfolio['orders']:
-        print("No limit orders yet.")
+        print("No orders yet.")
         return
     for order in portfolio['orders']:
         print(format_order(order))
@@ -1449,29 +1864,96 @@ def export_command(portfolio, args):
                   f"trades, Report sheet {report_rows} coins).")
 
 
+def protective_command(portfolio, args, command):
+    kinds = {'stop-loss': 'stop_loss', 'take-profit': 'take_profit',
+             'trailing-stop': 'trailing_stop'}
+    parsed = parse_protective_args(args, command, get_coins(portfolio))
+    if parsed is None:
+        return
+    coin, dollars, trigger = parsed
+    try:
+        current_price = fetch_price(coin, get_coins(portfolio))
+        order = place_protective_order(portfolio, kinds[command], coin,
+                                       dollars, trigger,
+                                       current_price=current_price)
+    except (requests.exceptions.RequestException, KrakenError,
+            ValueError) as e:
+        print(f"Error: {e}")
+        return
+    save_portfolio(portfolio)
+    print(f"Placed {format_order(order)}")
+    print(f"{order['reserved_amount']:.8f} {coin} reserved. "
+          f"{coin} is now {format_price(current_price)}.")
+    # A stop-loss/take-profit whose condition is already met fills now.
+    check_orders_and_alerts(portfolio, quiet=True)
+
+
+def value_history_command(portfolio):
+    normalize_portfolio(portfolio)
+    history = portfolio['value_history']
+    if not history:
+        print("No value snapshots yet. They are recorded while the GUI "
+              "runs (every 5 minutes at most).")
+        return
+    values = [snap['value'] for snap in history]
+    first, last = history[0], history[-1]
+    change = last['value'] - first['value']
+    percent = change / first['value'] * 100 if first['value'] else 0.0
+    print(f"Value snapshots: {len(history)} "
+          f"({first['time']} to {last['time']})")
+    print(f"First: ${first['value']:,.2f}   Last: ${last['value']:,.2f}   "
+          f"Change: {'+' if change >= 0 else '-'}${abs(change):,.2f} "
+          f"({percent:+.2f}%)")
+    print(f"High: ${max(values):,.2f}   Low: ${min(values):,.2f}")
+    print("Most recent:")
+    for snap in history[-10:]:
+        print(f"  {snap['time']}  ${snap['value']:,.2f}")
+
+
 def backtest_command(portfolio, args):
     coin_map = get_coins(portfolio)
     coin = default_coin(coin_map)
+    mode = 'sma'
     numbers = []
     for arg in args:
-        if arg.upper() in coin_map:
+        lowered = arg.lower()
+        if lowered in ('rsi', 'sweep'):
+            mode = lowered
+        elif arg.upper() in coin_map:
             coin = arg.upper()
         else:
             numbers.append(arg)
-    try:
-        fast = int(numbers[0]) if len(numbers) > 0 else 24
-        slow = int(numbers[1]) if len(numbers) > 1 else 168
-    except ValueError:
-        print("Usage: python paper_trade.py backtest [COIN] [fast_hours] [slow_hours]")
-        print("Example: python paper_trade.py backtest BTC 24 168")
-        return
+    usage = ("Usage: python paper_trade.py backtest [COIN] "
+             "[fast_hours] [slow_hours] | backtest rsi [COIN] | "
+             "backtest sweep [COIN]")
     try:
         closes = fetch_ohlc(coin, coin_map=coin_map)
-        result = backtest_sma(closes, fast=fast, slow=slow)
-    except (requests.exceptions.RequestException, KrakenError, ValueError) as e:
+        if mode == 'rsi':
+            if numbers:
+                print(usage)
+                return
+            lines = format_backtest(coin, backtest_rsi(closes))
+        elif mode == 'sweep':
+            if numbers:
+                print(usage)
+                return
+            lines = format_sweep(coin, sweep_sma(closes))
+        else:
+            fast = int(numbers[0]) if len(numbers) > 0 else 24
+            slow = int(numbers[1]) if len(numbers) > 1 else 168
+            lines = format_backtest(
+                coin, backtest_sma(closes, fast=fast, slow=slow))
+    except ValueError as e:
+        # int() failures land here too; distinguish by message shape.
+        if 'invalid literal' in str(e):
+            print(usage)
+        else:
+            print(f"Error: {e}")
+        return
+    except (requests.exceptions.RequestException, KrakenError) as e:
         print(f"Error: {e}")
         return
-    for line in format_backtest(coin, result):
+    for line in lines:
         print(line)
 
 
@@ -1522,6 +2004,10 @@ def main():
         reset_command(portfolio, args)
     elif command == 'export':
         export_command(portfolio, args)
+    elif command in ('stop-loss', 'take-profit', 'trailing-stop'):
+        protective_command(portfolio, args, command)
+    elif command == 'value-history':
+        value_history_command(portfolio)
     elif command == 'backtest':
         backtest_command(portfolio, args)
     elif command == 'price':
@@ -1554,7 +2040,11 @@ def main():
               "add-coin <SYMBOL> [PAIR] | update-coin <SYMBOL> <PAIR> | "
               "remove-coin <SYMBOL> | reset-coins | allocation | "
               "reset [--yes] | export [history|report|xlsx|all] | "
-              "backtest [COIN] [fast_hours] [slow_hours]]")
+              "stop-loss [COIN] <dollars> <price> | "
+              "take-profit [COIN] <dollars> <price> | "
+              "trailing-stop [COIN] <dollars> <percent> | "
+              "value-history | backtest [COIN] [fast_hours] [slow_hours] | "
+              "backtest rsi [COIN] | backtest sweep [COIN]]")
         print(f"Coins: {', '.join(get_coins(portfolio))}")
 
 

@@ -550,5 +550,254 @@ class TestFetchCandles(unittest.TestCase):
             closes = pt.fetch_ohlc('BTC', interval=1)
         self.assertIn('interval=1', get.call_args[0][0])
         self.assertEqual(candles[0], {'open': 100.0, 'high': 110.0,
-                                      'low': 90.0, 'close': 105.0})
+                                      'low': 90.0, 'close': 105.0,
+                                      'volume': 1.5})
+        self.assertEqual(candles[1]['volume'], 2.0)
         self.assertEqual(closes, [105.0, 97.0])
+
+
+class TestIndicators(unittest.TestCase):
+    def test_sma_series_alignment_and_warmup(self):
+        series = pt.sma_series([1, 2, 3, 4, 5], 3)
+        self.assertEqual(series, [None, None, 2.0, 3.0, 4.0])
+
+    def test_sma_series_window_one_and_too_short(self):
+        self.assertEqual(pt.sma_series([7, 8], 1), [7.0, 8.0])
+        self.assertEqual(pt.sma_series([7], 5), [None])
+        with self.assertRaises(ValueError):
+            pt.sma_series([1], 0)
+
+    def test_ema_series_seeded_with_sma(self):
+        # Seed = SMA of first 3 = 2; k = 0.5; then 4*.5+2*.5=3, 5*.5+3*.5=4.
+        self.assertEqual(pt.ema_series([1, 2, 3, 4, 5], 3),
+                         [None, None, 2.0, 3.0, 4.0])
+        self.assertEqual(pt.ema_series([1, 2], 5), [None, None])
+
+    def test_avg_cost_from_history(self):
+        portfolio = fresh_portfolio()
+        pt.apply_buy(portfolio, 'ETH', 100, 50)   # ~1.9948 ETH
+        pt.apply_buy(portfolio, 'ETH', 100, 100)  # ~0.9974 ETH
+        held = portfolio['holdings']['ETH']
+        self.assertAlmostEqual(pt.avg_cost(portfolio, 'ETH'), 200 / held)
+        # Selling half the position keeps the same average cost.
+        pt.apply_sell(portfolio, 'ETH', 75, 100)
+        self.assertAlmostEqual(pt.avg_cost(portfolio, 'ETH'), 200 / held)
+        self.assertIsNone(pt.avg_cost(portfolio, 'BTC'))
+
+
+class TestProtectiveOrders(unittest.TestCase):
+    def portfolio_with_eth(self):
+        portfolio = fresh_portfolio()
+        portfolio['holdings']['ETH'] = 2.0
+        return portfolio
+
+    def test_stop_loss_fills_at_or_below_trigger(self):
+        portfolio = self.portfolio_with_eth()
+        order = pt.place_protective_order(
+            portfolio, 'stop_loss', 'ETH', 50, 40, current_price=50)
+        self.assertEqual(order['kind'], 'stop_loss')
+        self.assertEqual(order['type'], 'sell')
+        self.assertAlmostEqual(order['reserved_amount'], 1.25)
+        self.assertAlmostEqual(portfolio['holdings']['ETH'], 0.75)
+        # Above the trigger: nothing.
+        self.assertEqual(pt.process_orders(portfolio, {'ETH': 41}), [])
+        self.assertEqual(order['status'], 'pending')
+        # At the trigger: sells the full $50, leftover coin returns.
+        events = pt.process_orders(portfolio, {'ETH': 40})
+        self.assertEqual(len(events), 1)
+        self.assertIn('Stop-loss', events[0])
+        self.assertEqual(order['status'], 'filled')
+        self.assertAlmostEqual(portfolio['holdings']['ETH'], 0.75)
+        self.assertAlmostEqual(portfolio['cash'], 10049.87)
+        self.assertEqual(portfolio['history'][0]['source'], 'stop_loss')
+
+    def test_stop_loss_gap_down_sells_reserved_coin(self):
+        portfolio = self.portfolio_with_eth()
+        pt.place_protective_order(portfolio, 'stop_loss', 'ETH', 50, 40,
+                                  current_price=50)
+        # Price gaps to $20: reserved 1.25 ETH is only worth $25.
+        events = pt.process_orders(portfolio, {'ETH': 20})
+        self.assertEqual(len(events), 1)
+        self.assertIn('$25.00', events[0])
+        self.assertAlmostEqual(portfolio['holdings']['ETH'], 0.75)
+        self.assertAlmostEqual(portfolio['cash'], 10000 + 25 - 25 * 0.0026)
+
+    def test_take_profit_fills_at_or_above_trigger(self):
+        portfolio = self.portfolio_with_eth()
+        order = pt.place_protective_order(
+            portfolio, 'take_profit', 'ETH', 50, 100, current_price=50)
+        self.assertAlmostEqual(order['reserved_amount'], 0.5)
+        self.assertEqual(pt.process_orders(portfolio, {'ETH': 99}), [])
+        events = pt.process_orders(portfolio, {'ETH': 120})
+        self.assertEqual(len(events), 1)
+        self.assertIn('Take-profit', events[0])
+        # Sold $50 worth at $120; the unused reserved coin came back.
+        self.assertAlmostEqual(portfolio['holdings']['ETH'],
+                               2.0 - 50 / 120)
+        self.assertEqual(portfolio['history'][0]['source'], 'take_profit')
+
+    def test_trailing_stop_tracks_peak_then_fills(self):
+        portfolio = self.portfolio_with_eth()
+        order = pt.place_protective_order(
+            portfolio, 'trailing_stop', 'ETH', 50, 10, current_price=50)
+        self.assertAlmostEqual(order['reserved_amount'], 1.0)
+        self.assertEqual(order['peak_price'], 50)
+        # Rises to $60: peak follows, no fill. $55 is within 10% of peak.
+        self.assertEqual(pt.process_orders(portfolio, {'ETH': 60}), [])
+        self.assertEqual(order['peak_price'], 60)
+        self.assertEqual(pt.process_orders(portfolio, {'ETH': 55}), [])
+        # $54 is exactly 10% below the $60 peak: fills.
+        events = pt.process_orders(portfolio, {'ETH': 54})
+        self.assertEqual(len(events), 1)
+        self.assertIn('Trailing stop', events[0])
+        self.assertEqual(order['status'], 'filled')
+        self.assertEqual(portfolio['history'][0]['source'], 'trailing_stop')
+
+    def test_trailing_stop_without_current_price_defers(self):
+        portfolio = self.portfolio_with_eth()
+        order = pt.place_protective_order(
+            portfolio, 'trailing_stop', 'ETH', 50, 10)
+        self.assertIsNone(order['peak_price'])
+        self.assertAlmostEqual(portfolio['holdings']['ETH'], 2.0)
+        # First processed price sets the peak and reserves the coin.
+        self.assertEqual(pt.process_orders(portfolio, {'ETH': 50}), [])
+        self.assertEqual(order['peak_price'], 50)
+        self.assertAlmostEqual(order['reserved_amount'], 1.0)
+        self.assertAlmostEqual(portfolio['holdings']['ETH'], 1.0)
+
+    def test_cancel_protective_returns_coin(self):
+        portfolio = self.portfolio_with_eth()
+        order = pt.place_protective_order(
+            portfolio, 'stop_loss', 'ETH', 50, 40, current_price=50)
+        pt.cancel_order(portfolio, order['id'])
+        self.assertAlmostEqual(portfolio['holdings']['ETH'], 2.0)
+        self.assertEqual(pt.process_orders(portfolio, {'ETH': 1}), [])
+
+    def test_protective_validation(self):
+        portfolio = self.portfolio_with_eth()
+        with self.assertRaises(ValueError):
+            pt.place_protective_order(portfolio, 'moon', 'ETH', 50, 40)
+        with self.assertRaises(ValueError):
+            pt.place_protective_order(portfolio, 'trailing_stop', 'ETH',
+                                      50, 100, current_price=50)
+        with self.assertRaises(ValueError):  # needs 25 ETH set aside
+            pt.place_protective_order(portfolio, 'stop_loss', 'ETH',
+                                      1000, 40, current_price=50)
+
+    def test_format_protective_orders(self):
+        portfolio = self.portfolio_with_eth()
+        sl = pt.place_protective_order(portfolio, 'stop_loss', 'ETH',
+                                       50, 40, current_price=50)
+        self.assertIn('STOP-LOSS SELL $50.00 ETH', pt.format_order(sl))
+        self.assertIn('<= $40.00', pt.format_order(sl))
+        ts = pt.place_protective_order(portfolio, 'trailing_stop', 'ETH',
+                                       25, 5, current_price=50)
+        text = pt.format_order(ts)
+        self.assertIn('TRAILING STOP SELL $25.00 ETH', text)
+        self.assertIn('5% drop', text)
+        self.assertIn('peak $50.00', text)
+        # Old orders without 'kind' still format as limit orders.
+        legacy = {'id': 9, 'status': 'pending', 'type': 'buy', 'coin': 'BTC',
+                  'dollars': 25, 'limit_price': 100,
+                  'time': '2026-12-20 20:44:00'}
+        self.assertIn('LIMIT BUY', pt.format_order(legacy))
+
+    def test_parse_protective_args(self):
+        coins = pt.DEFAULT_COINS
+        self.assertEqual(
+            pt.parse_protective_args(['ETH', '100', '3000'],
+                                     'stop-loss', coins),
+            ('ETH', 100.0, 3000.0))
+        self.assertEqual(
+            pt.parse_protective_args(['100', '5%'], 'trailing-stop', coins),
+            ('BTC', 100.0, 5.0))
+        self.assertIsNone(
+            pt.parse_protective_args(['ETH', '100'], 'stop-loss', coins))
+
+
+class TestValueHistory(unittest.TestCase):
+    def test_snapshot_total_includes_reserved(self):
+        from datetime import datetime
+        portfolio = fresh_portfolio()
+        portfolio['holdings']['ETH'] = 1.0
+        pt.place_limit_order(portfolio, 'buy', 'BTC', 100, 40000)
+        pt.place_limit_order(portfolio, 'sell', 'ETH', 25, 50)
+        snap = pt.record_value_snapshot(
+            portfolio, {'ETH': 60, 'BTC': 45000},
+            now=datetime(2026, 12, 21, 21, 0, 0))
+        # cash 9900 + reserved cash 100 + 1 ETH (held+reserved) at $60
+        self.assertEqual(snap['value'], 10060.0)
+        self.assertEqual(portfolio['value_history'], [snap])
+
+    def test_snapshot_throttle_and_cap(self):
+        from datetime import datetime, timedelta
+        portfolio = fresh_portfolio()
+        start = datetime(2026, 12, 21, 21, 0, 0)
+        self.assertIsNotNone(pt.record_value_snapshot(
+            portfolio, {}, now=start))
+        # 4 minutes later: throttled. 5 minutes: allowed.
+        self.assertIsNone(pt.record_value_snapshot(
+            portfolio, {}, now=start + timedelta(minutes=4)))
+        self.assertIsNotNone(pt.record_value_snapshot(
+            portfolio, {}, now=start + timedelta(minutes=5)))
+        # Cap at 2000, oldest dropped.
+        portfolio['value_history'] = [
+            {'time': '2026-01-01 00:00:00', 'value': float(i)}
+            for i in range(2000)]
+        pt.record_value_snapshot(portfolio, {},
+                                 now=datetime(2026, 12, 21, 21, 0, 0))
+        self.assertEqual(len(portfolio['value_history']), 2000)
+        self.assertEqual(portfolio['value_history'][0]['value'], 1.0)
+
+    def test_reset_clears_value_history(self):
+        portfolio = fresh_portfolio()
+        portfolio['value_history'] = [{'time': 'x', 'value': 1.0}]
+        pt.reset_portfolio(portfolio)
+        self.assertEqual(portfolio['value_history'], [])
+
+
+class TestBacktestUpgrades(unittest.TestCase):
+    def test_drawdown_and_sharpe_present(self):
+        closes = [100.0] * 200 + [50.0] * 50 + [100.0] * 50
+        result = pt.backtest_sma(closes, fast=2, slow=3)
+        self.assertIn('max_drawdown_pct', result)
+        self.assertGreater(result['max_drawdown_pct'], 0)
+        self.assertIsInstance(result['sharpe'], float)
+
+    def test_flat_prices_zero_drawdown_and_sharpe(self):
+        result = pt.backtest_sma([100.0] * 300, fast=24, slow=168)
+        self.assertEqual(result['max_drawdown_pct'], 0.0)
+        self.assertEqual(result['sharpe'], 0.0)  # zero stdev guarded
+
+    def test_rsi_series_bounds(self):
+        closes = [100 + i for i in range(30)]  # relentless rise
+        series = pt.rsi_series(closes, 14)
+        self.assertEqual(series[:14], [None] * 14)
+        self.assertEqual(series[14], 100.0)
+        falling = pt.rsi_series([130 - i for i in range(30)], 14)
+        self.assertEqual(falling[14], 0.0)
+
+    def test_backtest_rsi_buys_oversold_sells_overbought(self):
+        # Fall hard (RSI -> 0, buy), then rise hard (RSI -> 100, sell).
+        closes = ([100 - i * 2 for i in range(25)]
+                  + [52 + i * 3 for i in range(25)])
+        result = pt.backtest_rsi(closes)
+        actions = [t['action'] for t in result['trades']]
+        self.assertEqual(actions[0], 'buy')
+        self.assertIn('sell', actions)
+        self.assertIn('RSI', result['strategy'])
+        self.assertIn('max_drawdown_pct', result)
+        lines = pt.format_backtest('BTC', result)
+        self.assertTrue(any('Max drawdown' in line for line in lines))
+        self.assertTrue(any('Sharpe' in line for line in lines))
+
+    def test_sweep_sorted_and_skips_invalid(self):
+        closes = [100 + (i % 50) for i in range(400)]
+        results = pt.sweep_sma(closes, fasts=(6, 24, 500),
+                               slows=(72, 168))
+        # 500 >= both slows (and too long): skipped, 4 combos remain.
+        self.assertEqual(len(results), 4)
+        returns = [r[2] for r in results]
+        self.assertEqual(returns, sorted(returns, reverse=True))
+        lines = pt.format_sweep('BTC', results)
+        self.assertIn('SMA sweep BTC', lines[0])

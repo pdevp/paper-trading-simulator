@@ -45,8 +45,11 @@ cd paper-trading-simulator
 | `python paper_trade.py report` | Per-coin profit/loss: money in, money out, current value, fees, and net gain/loss |
 | `python paper_trade.py limit buy ETH 100 3000` | Buy $100 of ETH only if the price falls to $3,000 or below |
 | `python paper_trade.py limit sell ETH 50 4000` | Sell $50 of ETH only if the price rises to $4,000 or above |
-| `python paper_trade.py orders` | List limit orders and their status |
-| `python paper_trade.py cancel-order 1` | Cancel pending limit order #1 and return the reserved cash/coin |
+| `python paper_trade.py stop-loss ETH 100 3000` | Sell $100 of ETH if the price falls to $3,000 or below |
+| `python paper_trade.py take-profit ETH 100 5000` | Sell $100 of ETH if the price rises to $5,000 or above |
+| `python paper_trade.py trailing-stop ETH 100 5%` | Sell $100 of ETH if it falls 5% below its peak since placement |
+| `python paper_trade.py orders` | List orders (limit and protective) and their status |
+| `python paper_trade.py cancel-order 1` | Cancel pending order #1 and return the reserved cash/coin |
 | `python paper_trade.py alert ETH above 4000` | Alert when ETH reaches $4,000 or above (`below` works too) |
 | `python paper_trade.py alerts` | List price alerts and their status |
 | `python paper_trade.py delete-alert 1` | Delete price alert #1 |
@@ -59,6 +62,9 @@ cd paper-trading-simulator
 | `python paper_trade.py reset-coins` | Restore the 14 default coins |
 | `python paper_trade.py allocation` | Cash vs each coin as value and percent of the portfolio |
 | `python paper_trade.py backtest BTC 24 168` | SMA-crossover backtest on ~30 days of hourly candles vs buy & hold |
+| `python paper_trade.py backtest rsi BTC` | RSI backtest (buy RSI < 30, sell RSI > 70) vs buy & hold |
+| `python paper_trade.py backtest sweep BTC` | Rank fast/slow SMA combinations by backtest return |
+| `python paper_trade.py value-history` | Summary of recorded portfolio-value snapshots |
 | `python paper_trade.py export` | Write `history.csv`, `report.csv`, and `portfolio.xlsx` (`export history` / `export report` / `export xlsx` for one) |
 | `python paper_trade.py reset` | Start over with fresh $10,000 (asks first; `--yes` skips; coin list kept) |
 
@@ -66,7 +72,7 @@ Amounts are in dollars. Buys are limited by the cash available, and sells
 by the value of the coin held. The coin is optional in most commands and
 defaults to BTC (`buy 100`, `limit buy 100 90000`, `alert above 100000`).
 
-### Limit orders and price alerts
+### Limit orders, protective orders, and price alerts
 
 Placing a limit order reserves the money or coin up front, like a real
 exchange: a limit buy sets the cash aside so it cannot be spent twice, and
@@ -84,6 +90,15 @@ below), with a 30-second refresh as fallback. A limit order or alert whose
 condition is already true when placed fills/triggers right away. Each
 alert fires once, then stays in the list marked as triggered until you
 delete it.
+
+Protective orders are sells that guard a position: `stop-loss` sells
+when the price falls to your trigger, `take-profit` sells when it rises
+to your trigger, and `trailing-stop` sells when the price drops a set
+percent below its highest point since you placed it (the peak follows
+the price up, so gains get locked in). Like a limit sell, they reserve
+the coin up front and cancelling returns it. If the price gaps straight
+through a stop-loss, the reserved coin sells for whatever it is then
+worth instead of failing.
 
 ### Managing coins
 
@@ -122,9 +137,20 @@ numbers behind the GUI donut.
 moving-average crossover over about 30 days of Kraken hourly candles:
 all-in when the fast average is above the slow average, sell when it
 drops below, with the 0.26% fee on every trade. It reports the result
-against buy-and-hold over the same period. Defaults are BTC, 24h/168h.
+against buy-and-hold over the same period, plus the strategy's max
+drawdown (worst peak-to-trough fall) and annualized Sharpe ratio
+(return per unit of volatility). Defaults are BTC, 24h/168h.
+`backtest rsi [COIN]` runs an RSI mean-reversion strategy instead
+(buy when RSI < 30, sell when RSI > 70), and `backtest sweep [COIN]`
+ranks a grid of fast/slow SMA combinations by return — handy for
+seeing whether a result is robust or just one lucky setting.
 A strategy that wins a backtest is not guaranteed to win live — that
 gap is exactly what the simulator is for.
+
+While the GUI runs, a snapshot of total portfolio value is recorded
+at most every 5 minutes (and after each trade), up to 2000 snapshots.
+The GUI's **Value** tab charts them; `value-history` prints a summary
+(count, first, last, high, low, change) from the command line.
 
 `export` writes `history.csv` (every trade), `report.csv` (per-coin
 P/L), and `portfolio.xlsx` (both as History and Report sheets in one
@@ -133,8 +159,9 @@ Excel workbook, numbers kept numeric) next to the program files. The
 to install. `export history`, `export report`, and `export xlsx`
 write just one of them.
 
-`reset` starts over with fresh $10,000: holdings, history, limit
-orders, and alerts are erased, but your managed coin list is kept. It
+`reset` starts over with fresh $10,000: holdings, history, orders,
+alerts, and value snapshots are erased, but your managed coin list is
+kept. It
 asks for confirmation unless you pass `--yes`.
 
 ## GUI
@@ -151,19 +178,25 @@ A dark-themed Tkinter window with:
 - A trade panel with a coin dropdown, live price, amount box, Buy/Sell
   buttons, quick-amount buttons ($25 / $100 / $500 / $1000), and a
   Manage coins button opening the Coins tab
-- A target-price box with Limit Buy / Limit Sell and Alert Above /
-  Alert Below buttons (limit orders use the amount box too)
+- A target-price box with Limit Buy / Limit Sell, Alert Above /
+  Alert Below, and Stop Loss / Take Profit / Trail % buttons (orders
+  use the amount box too; Trail % reads the target as a percent)
 - A price chart for the selected coin with 1H / 6H / 24H / 7D / 30D
   range buttons (1-minute, 5-minute, 15-minute, then hourly candles)
   and a Line / Candles toggle — green/red candlesticks with wicks, or a
   closing-price line (30D defaults to the line, since 720 candles merge
-  into a band). High, low, and percent change are shown, and the
+  into a band). SMA (20) and EMA (50) overlay toggles, volume bars
+  along the bottom, a dashed average-cost line for coins you hold, and
+  a mouse crosshair reading out the hovered candle's open/high/low/
+  close and volume. High, low, and percent change are shown, and the
   current candle stretches live with the price stream
 - An allocation donut under the trade panel — cash vs each coin, with a
   percent legend, updated on every refresh
-- History, Report, Orders, Alerts, Coins, and Backtest tabs with a
-  scrollbar; the Backtest tab runs an SMA crossover (fast/slow hours)
-  on the selected coin and compares it with buy & hold, fees included;
+- History, Report, Orders, Alerts, Coins, Backtest, and Value tabs
+  with a scrollbar; the Backtest tab runs an SMA crossover (fast/slow
+  hours), an RSI strategy, or a parameter sweep on the selected coin
+  and compares with buy & hold, fees, drawdown, and Sharpe included;
+  the Value tab charts your recorded portfolio value over time;
   the Coins tab lists your coins with a symbol/pair form and
   Add / Update / Remove / Reset buttons — click a coin
   in the list to fill the form;
@@ -186,7 +219,8 @@ one appears in the other's history.
 Portfolio state lives in a local `portfolio.json` file, created on first
 run with $10,000 cash and no holdings. Every buy and sell is recorded in
 its `history` list, including the fee; pending limit orders and price
-alerts live in its `orders` and `alerts` lists; and your managed coin
+alerts live in its `orders` and `alerts` lists; value snapshots live
+in its `value_history` list; and your managed coin
 list lives in its `coins` table. Saves are atomic (written to a temp
 file, then swapped into place) and the previous good copy is kept as
 `portfolio.json.bak`; if `portfolio.json` is ever corrupted, the
@@ -207,10 +241,11 @@ automatically.
 python -m unittest test_paper_trade -v
 ```
 
-The tests cover trade fees, limit-order reservation/fill/cancel, price
-alerts, coin management (add/update/remove/reset and its safeguards),
-allocation, reset/export, the SMA backtest, the report math, atomic
-saves with backup recovery, live-stream message parsing, and old
-portfolio files. They pass prices in directly
+The tests cover trade fees, limit-order reservation/fill/cancel,
+protective orders (stop-loss/take-profit/trailing stop), price alerts,
+coin management (add/update/remove/reset and its safeguards),
+allocation, value snapshots, reset/export, SMA/RSI backtests and the
+parameter sweep, chart indicators, the report math, atomic saves with
+backup recovery, live-stream message parsing, and old portfolio files. They pass prices in directly
 or mock Kraken's replies, so they need no network and never touch your
 real `portfolio.json`.
