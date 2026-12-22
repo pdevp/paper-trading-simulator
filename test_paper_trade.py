@@ -377,7 +377,8 @@ class TestResetAndExport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, 'history.csv')
             self.assertEqual(pt.export_history_csv(portfolio, path), 2)
-            lines = open(path).read().strip().splitlines()
+            with open(path, encoding='utf-8') as f:
+                lines = f.read().strip().splitlines()
         self.assertEqual(lines[0],
                          'time,type,coin,dollars,amount,price,fee,source')
         self.assertIn(',buy,BTC,100.00,', lines[1])
@@ -390,7 +391,8 @@ class TestResetAndExport(unittest.TestCase):
             path = os.path.join(tmp, 'report.csv')
             self.assertEqual(
                 pt.export_report_csv(portfolio, {'BTC': 51000}, path), 1)
-            lines = open(path).read().strip().splitlines()
+            with open(path, encoding='utf-8') as f:
+                lines = f.read().strip().splitlines()
         self.assertEqual(lines[0], 'coin,money_in,money_out,held_value,'
                                    'fees,net,net_percent')
         self.assertTrue(lines[1].startswith('BTC,100.00,0.00,'))
@@ -457,6 +459,37 @@ class TestBacktest(unittest.TestCase):
         self.assertIn('Backtest BTC', text)
         self.assertIn('Strategy:', text)
         self.assertIn('Buy & hold:', text)
+
+
+
+class PortfolioFileSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, 'portfolio.json')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_save_leaves_no_temp_file_and_keeps_backup(self):
+        pt.save_portfolio({'cash': 9000, 'holdings': {}}, self.path)
+        pt.save_portfolio({'cash': 8000, 'holdings': {}}, self.path)
+        self.assertFalse(os.path.exists(self.path + '.tmp'))
+        with open(self.path + '.bak') as f:
+            self.assertEqual(json.load(f)['cash'], 9000)
+        self.assertEqual(pt.load_portfolio(self.path)['cash'], 8000)
+
+    def test_corrupt_portfolio_recovers_from_backup(self):
+        pt.save_portfolio({'cash': 9000, 'holdings': {}}, self.path)
+        pt.save_portfolio({'cash': 8000, 'holdings': {}}, self.path)
+        with open(self.path, 'w') as f:
+            f.write('{not json')
+        self.assertEqual(pt.load_portfolio(self.path)['cash'], 9000)
+
+    def test_corrupt_portfolio_without_backup_is_a_clear_error(self):
+        with open(self.path, 'w') as f:
+            f.write('{not json')
+        with self.assertRaises(ValueError):
+            pt.load_portfolio(self.path)
 
 
 if __name__ == '__main__':

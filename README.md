@@ -175,7 +175,11 @@ Portfolio state lives in a local `portfolio.json` file, created on first
 run with $10,000 cash and no holdings. Every buy and sell is recorded in
 its `history` list, including the fee; pending limit orders and price
 alerts live in its `orders` and `alerts` lists; and your managed coin
-list lives in its `coins` table. The file is listed in `.gitignore`, so
+list lives in its `coins` table. Saves are atomic (written to a temp
+file, then swapped into place) and the previous good copy is kept as
+`portfolio.json.bak`; if `portfolio.json` is ever corrupted, the
+program recovers from that backup instead of crashing. The file is
+listed in `.gitignore`, so
 your portfolio stays on your own machine and is never committed.
 
 Prices come from Kraken's public ticker endpoint; the chart uses its
@@ -193,7 +197,8 @@ python -m unittest test_paper_trade -v
 
 The tests cover trade fees, limit-order reservation/fill/cancel, price
 alerts, coin management (add/update/remove/reset and its safeguards),
-allocation, reset/export, the SMA backtest, the report math, and old
+allocation, reset/export, the SMA backtest, the report math, atomic
+saves with backup recovery, and old
 portfolio files. They pass prices in directly
 or mock Kraken's replies, so they need no network and never touch your
 real `portfolio.json`.

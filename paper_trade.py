@@ -1,5 +1,7 @@
 import csv
 import json
+import os
+import shutil
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
 
@@ -90,11 +92,36 @@ def load_portfolio(path='portfolio.json'):
             return normalize_portfolio(json.load(f))
     except FileNotFoundError:
         return normalize_portfolio({'cash': STARTING_CASH, 'holdings': {}})
+    except json.JSONDecodeError:
+        # A crash mid-save (or a hand-edit gone wrong) can leave the file
+        # unreadable. save_portfolio keeps the previous good copy as
+        # '<path>.bak', so fall back to that instead of crashing.
+        backup = path + '.bak'
+        try:
+            with open(backup, 'r') as f:
+                portfolio = normalize_portfolio(json.load(f))
+        except (FileNotFoundError, json.JSONDecodeError):
+            raise ValueError(
+                f'{path} is corrupted and no readable backup ({backup}) '
+                'exists. Fix or delete the file to start over.')
+        print(f'Warning: {path} was corrupted; recovered your portfolio '
+              f'from {backup}.')
+        return portfolio
 
 
 def save_portfolio(portfolio, path='portfolio.json'):
-    with open(path, 'w') as f:
+    # Write to a temp file first, then swap it into place with os.replace,
+    # so a crash mid-write can never leave a half-written portfolio.json.
+    # The previous good copy is kept as '<path>.bak' for load_portfolio's
+    # recovery path.
+    tmp_path = path + '.tmp'
+    with open(tmp_path, 'w') as f:
         json.dump(normalize_portfolio(portfolio), f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    if os.path.exists(path):
+        shutil.copyfile(path, path + '.bak')
+    os.replace(tmp_path, path)
 
 
 def _kraken_result(data):
