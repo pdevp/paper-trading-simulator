@@ -46,8 +46,8 @@ class PaperTradeApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Paper Trading Simulator")
-        self.root.geometry("1180x840")
-        self.root.minsize(980, 700)
+        self.root.geometry("1260x880")
+        self.root.minsize(1040, 720)
         self.root.configure(bg=BG)
         self.prices = {}
         self.tickers = {}
@@ -118,7 +118,7 @@ class PaperTradeApp:
         main = tk.Frame(root, bg=BG)
         main.grid(row=1, column=0, sticky='nsew', padx=16)
         main.grid_columnconfigure(0, weight=5)
-        main.grid_columnconfigure(1, weight=6)
+        main.grid_columnconfigure(1, weight=7)
         main.grid_rowconfigure(0, weight=1)
         left = tk.Frame(main, bg=BG)
         left.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
@@ -130,7 +130,7 @@ class PaperTradeApp:
                  font=("Segoe UI", 12, "bold")).pack(anchor='w', pady=(0, 4))
         columns = ('coin', 'amount', 'price', 'change', 'value', 'pl')
         self.table = ttk.Treeview(left, columns=columns, show='headings',
-                                  height=6)
+                                  height=5)
         self.table.tag_configure('up', foreground=GREEN)
         self.table.tag_configure('down', foreground=RED)
         for col, title, width in [('coin', 'Coin', 62), ('amount', 'Amount', 132),
@@ -139,7 +139,7 @@ class PaperTradeApp:
             self.table.heading(col, text=title)
             self.table.column(col, width=width, minwidth=width,
                               anchor='e' if col != 'coin' else 'w')
-        self.table.pack(fill='x')
+        self.table.pack(fill='both', expand=True)
         self.table.bind('<<TreeviewSelect>>', self.on_table_select)
 
         # --- Left: trade panel ---
@@ -222,8 +222,8 @@ class PaperTradeApp:
         tk.Label(left, text="Allocation", bg=BG, fg=FG,
                  font=("Segoe UI", 12, "bold")).pack(anchor='w', pady=(14, 4))
         donut_frame = tk.Frame(left, bg=PANEL)
-        donut_frame.pack(fill='x')
-        self.donut = tk.Canvas(donut_frame, height=180, bg=PANEL,
+        donut_frame.pack(fill='both', expand=True)
+        self.donut = tk.Canvas(donut_frame, height=210, bg=PANEL,
                                highlightthickness=0)
         self.donut.pack(side='left', fill='both', expand=True)
         self.donut.bind('<Configure>', lambda _e: self.draw_donut())
@@ -252,9 +252,9 @@ class PaperTradeApp:
                             command=lambda style=style: self.set_style(style))
             btn.pack(side='right', padx=2)
             self.style_btns[style] = btn
-        self.chart = tk.Canvas(right, height=230, bg=PANEL,
+        self.chart = tk.Canvas(right, height=320, bg=PANEL,
                                highlightthickness=0)
-        self.chart.pack(fill='x', pady=(4, 12))
+        self.chart.pack(fill='both', expand=True, pady=(4, 12))
         self.chart.bind('<Configure>', lambda _e: self.draw_chart())
 
         # --- Right: tabbed list ---
