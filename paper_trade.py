@@ -745,6 +745,21 @@ def process_orders_and_alerts(portfolio, prices):
     return process_orders(portfolio, prices) + process_alerts(portfolio, prices)
 
 
+def trailing_order_state(portfolio):
+    """Snapshot of pending trailing stops' peak/reservation.
+
+    process_orders can change these without producing an event (the
+    peak rises, or a deferred stop reserves its coin at the first
+    price). Callers that reload portfolio.json each cycle must save
+    when this state changes, or the peak is forgotten and the stop
+    trails from a stale, lower peak.
+    """
+    return {order['id']: (order.get('peak_price'),
+                           order.get('reserved_amount', 0.0))
+            for order in pending_orders(portfolio)
+            if order.get('kind') == 'trailing_stop'}
+
+
 # ---------- coin management ----------
 
 def _clean_symbol(symbol):
@@ -1620,9 +1635,11 @@ def check_orders_and_alerts(portfolio, quiet=False):
     except (requests.exceptions.RequestException, KrakenError) as e:
         print(f"Error fetching prices: {e}")
         return []
+    peaks_before = trailing_order_state(portfolio)
     events = process_orders_and_alerts(portfolio, prices)
-    if events:
+    if events or trailing_order_state(portfolio) != peaks_before:
         save_portfolio(portfolio)
+    if events:
         for event in events:
             print(event)
     elif not quiet:

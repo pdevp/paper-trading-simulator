@@ -28,7 +28,7 @@ from paper_trade import (CHART_RANGES, KrakenError, STARTING_CASH,
                          record_value_snapshot, remove_coin, reserved_amount,
                          reserved_cash, reset_coins, reset_portfolio,
                          resolve_coin_pair, save_portfolio, sma_series,
-                         sweep_sma, update_coin)
+                         sweep_sma, trailing_order_state, update_coin)
 
 # Dark theme palette
 BG = "#1e1e2e"
@@ -652,9 +652,13 @@ class PaperTradeApp:
             self.prices = {coin: t['price'] for coin, t in self.tickers.items()}
             # The GUI is the engine: every refresh checks limit orders
             # and price alerts against the fresh prices.
+            peaks_before = trailing_order_state(portfolio)
             events = process_orders_and_alerts(portfolio, self.prices)
             snapshot = record_value_snapshot(portfolio, self.prices)
-            if events or snapshot:
+            # A trailing stop's peak can rise with no event; save it
+            # or the next reload forgets the peak.
+            if (events or snapshot
+                    or trailing_order_state(portfolio) != peaks_before):
                 save_portfolio(portfolio)
             self.set_status("Prices updated. " + ("Live stream connected." if self.ws_live else "Auto-refresh every 30s."))
         except (requests.exceptions.RequestException, KrakenError) as e:
@@ -1011,10 +1015,15 @@ class PaperTradeApp:
                             last['high'] = max(last['high'], tick['price'])
                             last['low'] = min(last['low'], tick['price'])
             portfolio = load_portfolio()
+            peaks_before = trailing_order_state(portfolio)
             events = process_orders_and_alerts(portfolio, self.prices)
             if events:
                 record_value_snapshot(portfolio, self.prices,
                                       min_interval_seconds=0)
+                save_portfolio(portfolio)
+            elif trailing_order_state(portfolio) != peaks_before:
+                # Peak rose (or a deferred stop just reserved): persist
+                # it now, since the next tick reloads from disk.
                 save_portfolio(portfolio)
             self.show_portfolio(portfolio)
             self.draw_chart()

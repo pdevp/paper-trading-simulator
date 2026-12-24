@@ -665,6 +665,45 @@ class TestProtectiveOrders(unittest.TestCase):
         self.assertAlmostEqual(order['reserved_amount'], 1.0)
         self.assertAlmostEqual(portfolio['holdings']['ETH'], 1.0)
 
+    def test_trailing_peak_state_changes_without_event(self):
+        # The GUI/CLI reload portfolio.json each cycle and save on
+        # events, so a peak rise with no event must be detectable or
+        # it is forgotten and the stop trails from a stale peak.
+        portfolio = self.portfolio_with_eth()
+        pt.place_protective_order(
+            portfolio, 'trailing_stop', 'ETH', 50, 10, current_price=50)
+        before = pt.trailing_order_state(portfolio)
+        self.assertEqual(pt.process_orders(portfolio, {'ETH': 60}), [])
+        self.assertNotEqual(pt.trailing_order_state(portfolio), before)
+        # A fall that stays above the trigger changes nothing.
+        before = pt.trailing_order_state(portfolio)
+        self.assertEqual(pt.process_orders(portfolio, {'ETH': 55}), [])
+        self.assertEqual(pt.trailing_order_state(portfolio), before)
+
+    def test_trailing_peak_survives_reload_cycle(self):
+        # Simulate the GUI tick cycle (load -> process -> save if
+        # events or peak state changed -> reload): a spike to $60
+        # then a fall to $54 is 10% below the peak and must fill.
+        portfolio = self.portfolio_with_eth()
+        pt.place_protective_order(
+            portfolio, 'trailing_stop', 'ETH', 50, 10, current_price=50)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'portfolio.json')
+            pt.save_portfolio(portfolio, path)
+            events = []
+            for price in (60, 55, 54):
+                portfolio = pt.load_portfolio(path)
+                before = pt.trailing_order_state(portfolio)
+                events = pt.process_orders_and_alerts(
+                    portfolio, {'ETH': price})
+                if events or pt.trailing_order_state(portfolio) != before:
+                    pt.save_portfolio(portfolio, path)
+            self.assertEqual(len(events), 1)
+            self.assertIn('Trailing stop', events[0])
+            reloaded = pt.load_portfolio(path)
+            self.assertEqual(reloaded['orders'][0]['status'], 'filled')
+            self.assertEqual(reloaded['orders'][0]['peak_price'], 60)
+
     def test_cancel_protective_returns_coin(self):
         portfolio = self.portfolio_with_eth()
         order = pt.place_protective_order(
