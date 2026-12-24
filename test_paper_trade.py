@@ -1111,16 +1111,27 @@ class TestRunLab(unittest.TestCase):
         self.assertEqual(len(result['leaderboard']), 2)
         scores = [e['score'] for e in result['leaderboard']]
         self.assertEqual(scores, sorted(scores, reverse=True))
+        # Only strategies that traded in-sample are validated;
+        # Trend rider never entered, so it ranks last unvalidated.
         for entry in result['leaderboard']:
-            self.assertIn('out_of_sample', entry)
-            self.assertIn('overfit', entry)
+            if entry['in_sample']['trade_count']:
+                self.assertIn('out_of_sample', entry)
+                self.assertIn('overfit', entry)
+            else:
+                self.assertNotIn('out_of_sample', entry)
+        trend = [e for e in result['leaderboard']
+                 if e['name'] == 'Trend rider'][0]
+        self.assertEqual(trend['score'], -999.0)
         self.assertEqual(result['split']['dev_candles'], 140)
         # Round 2 prompt carries round 1 results back to the AI.
         self.assertIn('Trend rider', prompts[1])
         self.assertIn('INVALID Bad one', prompts[1])
         self.assertTrue(any('Round 1/2' in line for line in progress))
         lines = ai.format_lab_result(result)
-        self.assertTrue(any('out-of-sample' in line for line in lines))
+        # Neither strategy traded in-sample, so none is validated
+        # and both are labeled as never traded.
+        self.assertTrue(any('(never traded)' in line
+                            for line in lines))
 
     def _candles(self):
         return make_candles([100 + i * 0.5 for i in range(200)])
@@ -1177,6 +1188,122 @@ class TestRunLab(unittest.TestCase):
         lines = ai.format_lab_result(result)
         self.assertTrue(any('No valid strategies' in line
                             for line in lines))
+
+
+class TestLabScoring(unittest.TestCase):
+    def test_overfit_flag_cases(self):
+        # James's Dual SMA Rider: positive both periods, small
+        # drawdown, trails buy-and-hold out-of-sample — NOT overfit.
+        self.assertIsNone(ai.overfit_reason(
+            {'return_pct': 3.25, 'max_drawdown_pct': 2.0},
+            {'return_pct': 1.11, 'max_drawdown_pct': 3.0,
+             'buy_hold_pct': 8.78}))
+        # Positive in, negative out: flagged.
+        self.assertIn('lost money', ai.overfit_reason(
+            {'return_pct': 5.0, 'max_drawdown_pct': 2.0},
+            {'return_pct': -1.0, 'max_drawdown_pct': 3.0,
+             'buy_hold_pct': 8.78}))
+        # Positive out but drawdown blew up (>2x and >+10pts): flagged.
+        self.assertIn('drawdown blew up', ai.overfit_reason(
+            {'return_pct': 5.0, 'max_drawdown_pct': 2.0},
+            {'return_pct': 1.0, 'max_drawdown_pct': 15.0,
+             'buy_hold_pct': 8.78}))
+        # Drawdown doubled but only +3pts: not a blowup.
+        self.assertIsNone(ai.overfit_reason(
+            {'return_pct': 5.0, 'max_drawdown_pct': 3.0},
+            {'return_pct': 1.0, 'max_drawdown_pct': 6.5,
+             'buy_hold_pct': 8.78}))
+        # Never made money in-sample: nothing to be overfit about.
+        self.assertIsNone(ai.overfit_reason(
+            {'return_pct': -2.0, 'max_drawdown_pct': 2.0},
+            {'return_pct': -9.0, 'max_drawdown_pct': 20.0,
+             'buy_hold_pct': 8.78}))
+
+    def test_never_traded_scores_below_every_traded(self):
+        idle = {'return_pct': 0.0, 'max_drawdown_pct': 0.0,
+                'trade_count': 0}
+        loser = {'return_pct': -50.0, 'max_drawdown_pct': 60.0,
+                 'trade_count': 3}
+        self.assertEqual(ai.score_result(idle), -999.0)
+        self.assertLess(ai.score_result(idle), ai.score_result(loser))
+
+    def _traded(self, name, position):
+        return {'name': name, 'entry': [
+                    {'indicator': 'sma', 'window': 2, 'op': '>',
+                     'compare_indicator': 'sma', 'compare_window': 3}],
+                'exit': [{'indicator': 'sma', 'window': 2, 'op': '<',
+                          'compare_indicator': 'sma',
+                          'compare_window': 3}],
+                'stop_loss_pct': 50, 'position_pct': position}
+
+    def test_validation_slots_skip_never_traded(self):
+        candles = make_candles([100 + i * 0.5 for i in range(200)])
+        proposals = [self._traded(f'Trader {i}', 40 + i * 10)
+                     for i in range(5)]
+        proposals += [
+            {'name': 'Idle 1', 'entry': [
+                {'indicator': 'rsi', 'window': 14, 'op': '<',
+                 'value': 1}], 'stop_loss_pct': 5},
+            {'name': 'Idle 2', 'entry': [
+                {'indicator': 'rsi', 'window': 14, 'op': '<',
+                 'value': 2}], 'stop_loss_pct': 5},
+        ]
+        result = ai.run_lab(
+            'goal', 'ETH', candles, rounds=1, proposals_per_round=7,
+            chat_fn=lambda b, m: json.dumps(proposals))
+        board = result['leaderboard']
+        self.assertEqual(len(board), 7)
+        # Idle strategies sorted last, labeled, not validated.
+        self.assertEqual({e['name'] for e in board[-2:]},
+                         {'Idle 1', 'Idle 2'})
+        for entry in board[:5]:
+            self.assertIn('out_of_sample', entry)
+        for entry in board[-2:]:
+            self.assertNotIn('out_of_sample', entry)
+        lines = ai.format_lab_result(result)
+        self.assertTrue(any('(never traded)' in line
+                            for line in lines))
+        # Header carries the in-sample buy-and-hold yardstick.
+        self.assertIn('In-sample buy & hold:', lines[1])
+        self.assertAlmostEqual(
+            result['split']['in_sample_buy_hold_pct'],
+            board[0]['in_sample']['buy_hold_pct'])
+
+    def test_duplicates_rejected_across_rounds(self):
+        candles = make_candles([100 + i * 0.5 for i in range(200)])
+        first = self._traded('Original', 50)
+        renamed = dict(first, name='Same rules, new name')
+        other = self._traded('Different', 60)
+        replies = [json.dumps([first]),
+                   json.dumps([renamed, other])]
+        prompts = []
+
+        def fake_chat(backend, messages):
+            prompts.append(messages[-1]['content'])
+            return replies[len(prompts) - 1]
+
+        result = ai.run_lab('goal', 'ETH', candles, rounds=2,
+                            proposals_per_round=2, chat_fn=fake_chat)
+        self.assertEqual({e['name'] for e in result['leaderboard']},
+                         {'Original', 'Different'})
+        self.assertEqual(len(result['invalid']), 1)
+        self.assertIn('duplicate', result['invalid'][0]['error'])
+
+    def test_default_six_proposals_per_round(self):
+        import inspect
+        default = inspect.signature(
+            ai.run_lab).parameters['proposals_per_round'].default
+        self.assertEqual(default, 6)
+        candles = make_candles([100 + i * 0.5 for i in range(200)])
+        prompts = []
+
+        def fake_chat(backend, messages):
+            prompts.append(messages[-1]['content'])
+            return json.dumps([self._traded('Solo', 50)])
+
+        ai.run_lab('goal', 'ETH', candles, rounds=1,
+                   chat_fn=fake_chat)
+        self.assertIn('exactly 6 strategy objects', prompts[0])
 
 
 class TestBackends(unittest.TestCase):

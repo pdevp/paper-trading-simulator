@@ -173,8 +173,14 @@ trading strategies for your goal. The AI never writes code and never
 trades — it proposes strategies as **structured rules** in a small JSON
 language, the app validates every rule, backtests each strategy, feeds
 the results back, and the AI proposes an improved, more diverse round.
-After the rounds you get a leaderboard ranked by return minus half the
-max drawdown, fees included. If a model reply comes back as malformed
+Each round asks for six strategies; exact duplicates of strategies
+already tried (same rules, name ignored) are rejected and fed back
+instead of being backtested again. After the rounds you get a
+leaderboard ranked by return minus half the max drawdown, fees
+included, with the in-sample buy-and-hold return in the header for
+context. Strategies that never traded rank below everything that did
+(sitting in cash at 0.00% doesn't beat a strategy that tried) and are
+labeled "(never traded)". If a model reply comes back as malformed
 JSON (trailing commas, comments, smart quotes, and the like), the lab
 repairs what it can, salvages intact strategies from a broken reply,
 and re-asks with a corrective prompt before giving up on a round — one
@@ -191,13 +197,18 @@ below 35 AND price above SMA(168); sell when RSI(14) above 65 OR
 trailing stop 8%.
 
 **Overfitting guard:** strategies are developed on the first 70% of
-~30 days of hourly candles. The top 3 are then validated on the
-held-out last 30% — data the AI never saw — and flagged with an
-overfit warning when they made money in-sample but trail buy-and-hold
-(the development candles seed the indicators for that validation, so
-a long-window strategy like price-vs-SMA(336) can trade from the
-first held-out candle instead of waiting for its window to fill)
-badly out-of-sample. Best-of-many on one month is mostly luck; the
+~30 days of hourly candles. The top 5 strategies that actually
+traded are then validated on the held-out last 30% — data the AI
+never saw (the development candles seed the indicators for that
+validation, so a long-window strategy like price-vs-SMA(336) can
+trade from the first held-out candle instead of waiting for its
+window to fill). A strategy earns an overfit warning only when it
+made money in-sample and then lost money out-of-sample, or its
+drawdown blew up there (more than double, and at least 10 points
+worse). Merely trailing buy-and-hold on unseen data is not flagged:
+a capital-preservation strategy that stays positive with small
+drawdown in both periods is doing its job even when holding would
+have made more. Best-of-many on one month is mostly luck; the
 held-out column is the honest one, and even it does not predict the
 future.
 

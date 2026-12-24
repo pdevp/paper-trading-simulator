@@ -460,8 +460,43 @@ def backtest_strategy(candles, strategy, starting_cash=STARTING_CASH,
 def score_result(result):
     """Leaderboard score: return penalized by drawdown, so a strategy
     that gained 10% with a 40% drawdown ranks below one that gained
-    8% smoothly. score = return_pct - 0.5 * max_drawdown_pct."""
+    8% smoothly. score = return_pct - 0.5 * max_drawdown_pct.
+
+    A strategy that never traded scores a -999 sentinel: sitting in
+    cash at 0.00% would otherwise outrank every losing strategy and
+    waste held-out validation slots. It stays on the leaderboard,
+    sorted below everything that actually traded."""
+    if not result.get('trade_count'):
+        return -999.0
     return result['return_pct'] - 0.5 * result['max_drawdown_pct']
+
+
+def overfit_reason(in_sample, out_of_sample):
+    """Why a strategy looks overfit, or None if it doesn't.
+
+    Flagged only when it made money in-sample and then either lost
+    money out-of-sample or its drawdown blew up (more than double
+    the in-sample drawdown, and at least 10 points worse). Merely
+    trailing buy-and-hold on unseen data is NOT overfitting — a
+    capital-preservation strategy that stays positive with small
+    drawdown in both periods is doing its job even when holding
+    would have made more."""
+    if in_sample['return_pct'] <= 0:
+        return None
+    reasons = []
+    if out_of_sample['return_pct'] < 0:
+        reasons.append('lost money out-of-sample')
+    in_dd = in_sample['max_drawdown_pct']
+    if out_of_sample['max_drawdown_pct'] > max(2 * in_dd, in_dd + 10):
+        reasons.append('drawdown blew up out-of-sample')
+    return ' and '.join(reasons) or None
+
+
+def _strategy_key(strategy):
+    """Canonical identity of a validated strategy, ignoring its name,
+    for duplicate detection across rounds."""
+    return json.dumps({k: v for k, v in strategy.items()
+                       if k != 'name'}, sort_keys=True)
 
 
 # ---------- parsing AI replies ----------
@@ -725,15 +760,16 @@ def _round_prompt(goal, coin, dev_candles, history, proposals):
 
 
 def run_lab(goal, coin, candles, backend='ollama', rounds=3,
-            proposals_per_round=4, chat_fn=None, progress=None):
+            proposals_per_round=6, chat_fn=None, progress=None):
     """Run the propose -> backtest -> feedback loop.
 
     candles: full hourly candle list; first 70% is development data,
     last 30% is held out for validation. chat_fn(backend, messages)
     returns AI text (defaults to chat()). progress(line) receives
     human-readable updates. Returns a dict with the leaderboard
-    (best first, top 3 carrying out-of-sample results + overfit flag),
-    per-round records, and split info.
+    (best first; the top 5 strategies that actually traded carry
+    out-of-sample results + overfit flag), per-round records, and
+    split info including the in-sample buy-and-hold return.
     """
     if len(candles) < 100:
         raise LabError(f"Need at least 100 hourly candles for the lab, "
@@ -745,6 +781,13 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
         chat_fn = chat
     split_at = int(len(candles) * 0.7)
     dev, held_out = candles[:split_at], candles[split_at:]
+    # Buy-and-hold on the development data, fees both ways — the
+    # yardstick the leaderboard header shows for goal assessment.
+    in_sample_bh = ((1 - FEE_RATE) ** 2
+                    * dev[-1]['close'] / dev[0]['close'] - 1) * 100
+    split = {'dev_candles': len(dev),
+             'held_out_candles': len(held_out),
+             'in_sample_buy_hold_pct': in_sample_bh}
 
     def report(line):
         if progress:
@@ -755,6 +798,7 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
            f"held-out validation: {len(held_out)} candles the AI "
            f"never sees.")
     history = []       # every proposal, valid or not, in order
+    seen_keys = set()  # canonical keys of strategies already tried
     round_records = []
     for round_no in range(1, rounds + 1):
         report(f"Round {round_no}/{rounds}: asking "
@@ -822,6 +866,13 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
                     if isinstance(raw, dict) else 'Unnamed')
             try:
                 strategy = validate_strategy(raw)
+                key = _strategy_key(strategy)
+                if key in seen_keys:
+                    raise ValueError(
+                        'duplicate of a strategy already tried '
+                        '(same rules, name ignored) — propose '
+                        'something different')
+                seen_keys.add(key)
             except ValueError as e:
                 entry = {'name': name, 'strategy': None, 'error': str(e),
                          'round': round_no}
@@ -853,22 +904,28 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
             'leaderboard': [],
             'rounds': round_records,
             'invalid': [e for e in history if e.get('error')],
-            'split': {'dev_candles': len(dev),
-                      'held_out_candles': len(held_out)},
+            'split': split,
         }
-    report("Validating the top 3 on held-out data...")
-    for entry in leaderboard[:3]:
+    # Validate the top 5 that actually traded; 0-trade strategies
+    # stay listed (sorted last) but don't waste validation slots.
+    to_validate = [e for e in leaderboard
+                   if e['in_sample']['trade_count'] > 0][:5]
+    if to_validate:
+        report(f"Validating the top {len(to_validate)} traded "
+               f"strategies on held-out data...")
+    else:
+        report("No strategy traded in-sample — nothing to validate "
+               "on held-out data.")
+    for entry in to_validate:
         # Dev candles seed the indicators only; trades/equity count
         # from the first held-out candle. Without this a 168h+ window
         # is blind for most (336h: all) of the ~217 held-out candles.
         oos = backtest_strategy(held_out, entry['strategy'],
                                 warmup_candles=dev)
         entry['out_of_sample'] = oos
-        # Overfit: looked good in-sample but on unseen data it trails
-        # simply holding by a wide margin.
-        entry['overfit'] = bool(
-            entry['in_sample']['return_pct'] > 0
-            and oos['return_pct'] < oos['buy_hold_pct'] - 5)
+        entry['overfit_reason'] = overfit_reason(entry['in_sample'],
+                                                 oos)
+        entry['overfit'] = entry['overfit_reason'] is not None
         flag = '  ⚠ OVERFIT?' if entry['overfit'] else ''
         report(f"  {entry['name']}: {oos['return_pct']:+.2f}% "
                f"out-of-sample (buy & hold {oos['buy_hold_pct']:+.2f}%)"
@@ -878,18 +935,21 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
         'leaderboard': leaderboard,
         'rounds': round_records,
         'invalid': [e for e in history if e.get('error')],
-        'split': {'dev_candles': len(dev),
-                  'held_out_candles': len(held_out)},
+        'split': split,
     }
 
 
 def format_lab_result(result):
     """Leaderboard lines for CLI and GUI."""
+    bh = result['split'].get('in_sample_buy_hold_pct')
+    bh_text = (f" In-sample buy & hold: {bh:+.2f}%."
+               if bh is not None else '')
     lines = [f"Strategy Lab — {result['coin']} — goal: {result['goal']}",
              f"Developed on {result['split']['dev_candles']} hourly "
              f"candles, validated on {result['split']['held_out_candles']} "
              f"held-out candles. Ranked by return minus half the max "
-             f"drawdown; fees included."]
+             f"drawdown; fees included.{bh_text} Strategies that "
+             f"never traded rank last and are not validated."]
     if not result['leaderboard']:
         lines.append("No valid strategies were produced — the AI's "
                      "replies never parsed or never validated. Try "
@@ -900,12 +960,17 @@ def format_lab_result(result):
                 f"in-sample {r['return_pct']:+.2f}%  "
                 f"drawdown {r['max_drawdown_pct']:.1f}%  "
                 f"Sharpe {r['sharpe']:.2f}  {r['trade_count']} trades")
+        if not r['trade_count']:
+            line += "  (never traded)"
         oos = entry.get('out_of_sample')
         if oos:
             line += (f"  |  out-of-sample {oos['return_pct']:+.2f}% "
                      f"(buy & hold {oos['buy_hold_pct']:+.2f}%)")
             if entry.get('overfit'):
-                line += "  ⚠ OVERFIT? only worked in-sample"
+                reason = entry.get('overfit_reason') \
+                    or 'only worked in-sample'
+                line += (f"  ⚠ OVERFIT? positive in-sample but "
+                         f"{reason}")
         lines.append(line)
         lines.append(f"    {entry['description']}")
     if result['invalid']:
