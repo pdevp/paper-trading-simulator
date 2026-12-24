@@ -12,6 +12,7 @@ try:
 except ImportError:
     websocket = None
 
+import ai_strategy
 from paper_trade import (CHART_RANGES, KrakenError, STARTING_CASH,
                          add_coin, allocation, avg_cost,
                          apply_buy, apply_sell, backtest_rsi, backtest_sma,
@@ -68,6 +69,10 @@ class PaperTradeApp:
         self._chart_view = None  # geometry of last draw, for crosshair
         self.view = 'history'  # history | report | orders | alerts | coins | backtest
         self.backtest_lines = []
+        self.lab_lines = []
+        self.lab_result = None
+        self.lab_queue = queue.Queue()
+        self.lab_running = False
         self.list_items = []  # (kind, id) per listbox line, for double-click
         self.coin_map = {}
         self.ws_queue = queue.Queue()  # ticks from the stream thread
@@ -324,7 +329,10 @@ class PaperTradeApp:
         self.backtest_btn.pack(side='left', padx=(0, 4))
         self.value_btn = tk.Button(toggle, text="Value", relief='flat',
                                    command=lambda: self.set_view('value'))
-        self.value_btn.pack(side='left')
+        self.value_btn.pack(side='left', padx=(0, 4))
+        self.lab_btn = tk.Button(toggle, text="Lab", relief='flat',
+                                 command=lambda: self.set_view('lab'))
+        self.lab_btn.pack(side='left')
 
         # Coin management form, shown only in the Coins view. Add/update
         # verify the pair with Kraken before saving; pair may be blank
@@ -382,6 +390,55 @@ class PaperTradeApp:
         tk.Button(bt_inner, text="Sweep", command=self.gui_backtest_sweep,
                   bg=BG, fg=FG, font=("Segoe UI", 10, "bold"),
                   relief='flat', padx=8).pack(side='left', padx=2)
+
+        # AI Strategy Lab form, shown only in the Lab view. The AI
+        # proposes rule strategies; the app backtests them (70% of
+        # candles to develop, 30% held out to validate).
+        self.lab_form = tk.Frame(right, bg=PANEL)
+        lab_inner = tk.Frame(self.lab_form, bg=PANEL)
+        lab_inner.pack(fill='x', padx=8, pady=8)
+        tk.Label(lab_inner, text="AI Strategy Lab — goal for the "
+                 "selected coin:", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 10, "bold")).pack(anchor='w')
+        self.lab_goal_entry = tk.Entry(lab_inner, font=("Segoe UI", 11),
+                                       bg=BG, fg=FG, insertbackground=FG)
+        self.lab_goal_entry.insert(
+            0, "Beat buy-and-hold with lower drawdown, "
+               "at most a few trades a week")
+        self.lab_goal_entry.pack(fill='x', pady=(4, 6))
+        lab_row = tk.Frame(lab_inner, bg=PANEL)
+        lab_row.pack(fill='x')
+        tk.Label(lab_row, text="Backend", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 10)).pack(side='left', padx=(0, 4))
+        self.lab_backend_var = tk.StringVar(value='Ollama (local)')
+        backend_menu = tk.OptionMenu(
+            lab_row, self.lab_backend_var,
+            *[ai_strategy.BACKEND_LABELS[b] for b in ai_strategy.BACKENDS])
+        backend_menu.config(bg=BG, fg=FG, relief='flat',
+                            font=("Segoe UI", 10),
+                            activebackground=ACCENT)
+        backend_menu['menu'].config(bg=PANEL, fg=FG)
+        backend_menu.pack(side='left', padx=(0, 8))
+        tk.Label(lab_row, text="Rounds", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 10)).pack(side='left', padx=(0, 4))
+        self.lab_rounds_var = tk.StringVar(value='3')
+        rounds_menu = tk.OptionMenu(lab_row, self.lab_rounds_var,
+                                    '1', '2', '3', '4', '5')
+        rounds_menu.config(bg=BG, fg=FG, relief='flat',
+                           font=("Segoe UI", 10), activebackground=ACCENT)
+        rounds_menu['menu'].config(bg=PANEL, fg=FG)
+        rounds_menu.pack(side='left', padx=(0, 8))
+        self.lab_run_btn = tk.Button(
+            lab_row, text="Run Lab", command=self.gui_run_lab,
+            bg=ACCENT, fg=FG, font=("Segoe UI", 10, "bold"),
+            relief='flat', padx=10)
+        self.lab_run_btn.pack(side='left', padx=(0, 6))
+        self.lab_save_btn = tk.Button(
+            lab_row, text="Save top strategy",
+            command=self.gui_save_top_strategy, bg=BG, fg=FG,
+            font=("Segoe UI", 10, "bold"), relief='flat', padx=8,
+            state='disabled')
+        self.lab_save_btn.pack(side='left')
 
         list_frame = tk.Frame(right, bg=BG)
         self.list_frame = list_frame
@@ -448,6 +505,11 @@ class PaperTradeApp:
                                     before=self.list_frame)
         else:
             self.backtest_form.pack_forget()
+        if view == 'lab':
+            self.lab_form.pack(fill='x', pady=(8, 0),
+                               before=self.list_frame)
+        else:
+            self.lab_form.pack_forget()
         self.show_list(load_portfolio())
 
     def on_table_select(self, _event):
@@ -536,7 +598,8 @@ class PaperTradeApp:
                           ('alerts', self.alerts_btn),
                           ('coins', self.coins_btn),
                           ('backtest', self.backtest_btn),
-                          ('value', self.value_btn)]:
+                          ('value', self.value_btn),
+                          ('lab', self.lab_btn)]:
             btn.config(bg=ACCENT if self.view == view else PANEL, fg=FG)
         self.listbox.delete(0, tk.END)
         self.list_items = []
@@ -586,6 +649,40 @@ class PaperTradeApp:
             for line in lines:
                 self.listbox.insert(tk.END, line)
                 self.list_items.append(None)
+            return
+        if self.view == 'lab':
+            lines = self.lab_lines or [
+                "The AI proposes rule strategies (never code); the app",
+                "backtests each on the first 70% of hourly candles and",
+                "validates the top 3 on the held-out 30% — strategies",
+                "that only worked in-sample get an overfit warning.",
+                "",
+                "Pick a coin in the trade panel, write a goal, choose a",
+                "backend, and click Run Lab. Ollama runs locally",
+                "(ollama pull qwen3.5:4b once); Cloudflare/EXAONE/Gemini",
+                "read their API key from an environment variable.",
+                "",
+                "Saved strategies appear below after you save one."]
+            saved = ai_strategy.list_strategies(portfolio)
+            if saved and not self.lab_running:
+                lines = lines + ["", f"Saved strategies ({len(saved)}):"]
+                for i, record in enumerate(saved, 1):
+                    stats = []
+                    if record.get('coin'):
+                        stats.append(record['coin'])
+                    if record.get('out_of_sample_pct') is not None:
+                        stats.append(
+                            f"out-of-sample "
+                            f"{record['out_of_sample_pct']:+.2f}%")
+                    if record.get('overfit'):
+                        stats.append("⚠ overfit?")
+                    suffix = f"  ({', '.join(stats)})" if stats else ""
+                    lines.append(f"  {i}. {record['name']}{suffix}")
+                    lines.append(f"     {record.get('description', '')}")
+            for line in lines:
+                self.listbox.insert(tk.END, line)
+                self.list_items.append(None)
+            self.listbox.see(tk.END)
             return
         if self.view == 'coins':
             for symbol, (pair, key) in get_coins(portfolio).items():
@@ -932,6 +1029,92 @@ class PaperTradeApp:
                            font=("Segoe UI", 9),
                            text=f"Now ${values[-1]:,.2f}   "
                                 f"High ${high:,.2f}")
+
+
+    # ---------- AI Strategy Lab ----------
+
+    def gui_run_lab(self):
+        if self.lab_running:
+            return
+        coin = self.coin_var.get()
+        goal = self.lab_goal_entry.get().strip() or \
+            "Beat buy-and-hold with lower drawdown"
+        label = self.lab_backend_var.get()
+        backend = next(name for name, text
+                       in ai_strategy.BACKEND_LABELS.items()
+                       if text == label)
+        rounds = int(self.lab_rounds_var.get())
+        coin_map = dict(self.coin_map)
+        self.lab_running = True
+        self.lab_result = None
+        self.lab_lines = []
+        self.lab_run_btn.config(state='disabled', text='Running...')
+        self.lab_save_btn.config(state='disabled')
+        self.show_list(load_portfolio())
+        self.set_status(f"Strategy Lab running for {coin} via {label} "
+                        f"— the window stays usable.")
+
+        def work():
+            try:
+                candles = fetch_candles(coin, interval=60,
+                                        coin_map=coin_map)
+                result = ai_strategy.run_lab(
+                    goal, coin, candles, backend=backend, rounds=rounds,
+                    progress=lambda line: self.lab_queue.put(
+                        ('line', line)))
+                self.lab_queue.put(('done', result))
+            except (requests.exceptions.RequestException, KrakenError,
+                    ai_strategy.LabError) as e:
+                self.lab_queue.put(('error', str(e)))
+            except Exception as e:  # never leave the button stuck
+                self.lab_queue.put(('error', f"Unexpected error: {e}"))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(200, self._drain_lab_queue)
+
+    def _drain_lab_queue(self):
+        try:
+            while True:
+                kind, payload = self.lab_queue.get_nowait()
+                if kind == 'line':
+                    self.lab_lines.append(payload)
+                elif kind == 'done':
+                    self.lab_result = payload
+                    self.lab_lines.append('')
+                    self.lab_lines.extend(
+                        ai_strategy.format_lab_result(payload))
+                    self.lab_running = False
+                    self.lab_run_btn.config(state='normal',
+                                            text='Run Lab')
+                    self.lab_save_btn.config(state='normal')
+                    self.set_status(
+                        "Strategy Lab finished. Save the top strategy "
+                        "or run another round.", GREEN)
+                elif kind == 'error':
+                    self.lab_lines.append(f"Error: {payload}")
+                    self.lab_running = False
+                    self.lab_run_btn.config(state='normal',
+                                            text='Run Lab')
+                    self.set_status(f"Strategy Lab error: {payload}", RED)
+        except queue.Empty:
+            pass
+        if self.view == 'lab':
+            self.show_list(load_portfolio())
+        if self.lab_running:
+            self.root.after(200, self._drain_lab_queue)
+
+    def gui_save_top_strategy(self):
+        if not self.lab_result or not self.lab_result['leaderboard']:
+            return
+        top = dict(self.lab_result['leaderboard'][0])
+        top['coin'] = self.lab_result['coin']
+        portfolio = load_portfolio()
+        record = ai_strategy.save_strategy(portfolio, top)
+        save_portfolio(portfolio)
+        self.lab_save_btn.config(state='disabled')
+        self.set_status(f"Saved strategy '{record['name']}' — it is "
+                        f"listed at the bottom of the Lab tab.", GREEN)
+        self.show_list(portfolio)
 
     # ---------- live price stream ----------
 

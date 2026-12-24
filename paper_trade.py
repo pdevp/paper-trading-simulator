@@ -77,6 +77,7 @@ def normalize_portfolio(portfolio):
     portfolio.setdefault('orders', [])
     portfolio.setdefault('alerts', [])
     portfolio.setdefault('value_history', [])
+    portfolio.setdefault('strategies', [])
     portfolio.setdefault('cost', {})
     if not portfolio.get('coins'):
         portfolio['coins'] = default_coins_json()
@@ -1065,7 +1066,7 @@ def reset_portfolio(portfolio):
     portfolio.clear()
     portfolio.update({'cash': STARTING_CASH, 'holdings': {}, 'cost': {},
                       'history': [], 'orders': [], 'alerts': [],
-                      'value_history': [],
+                      'value_history': [], 'strategies': [],
                       'next_order_id': 1, 'next_alert_id': 1})
     if coins:
         portfolio['coins'] = coins
@@ -1974,6 +1975,96 @@ def backtest_command(portfolio, args):
         print(line)
 
 
+def parse_lab_args(args, coin_map):
+    """Parse `lab [COIN] [backend] [rounds] goal words...` flexibly.
+
+    Returns (coin, backend, rounds, goal). Coin/backend/rounds may
+    appear in any order before the goal; everything else is goal text.
+    """
+    import ai_strategy
+    coin = default_coin(coin_map)
+    backend = 'ollama'
+    rounds = 3
+    goal_words = []
+    for arg in args:
+        lowered = arg.lower()
+        if not goal_words and arg.upper() in coin_map:
+            coin = arg.upper()
+        elif not goal_words and lowered in ai_strategy.BACKENDS:
+            backend = lowered
+        elif not goal_words and lowered.isdigit() and 1 <= int(lowered) <= 5:
+            rounds = int(lowered)
+        else:
+            goal_words.append(arg)
+    goal = ' '.join(goal_words).strip() or (
+        'Beat buy-and-hold with lower drawdown')
+    return coin, backend, rounds, goal
+
+
+def lab_command(portfolio, args):
+    """AI Strategy Lab: AI proposes rule strategies, we backtest them."""
+    import ai_strategy
+    coin_map = get_coins(portfolio)
+    coin, backend, rounds, goal = parse_lab_args(args, coin_map)
+    try:
+        candles = fetch_candles(coin, interval=60, coin_map=coin_map)
+        result = ai_strategy.run_lab(
+            goal, coin, candles, backend=backend, rounds=rounds,
+            progress=print)
+    except (requests.exceptions.RequestException, KrakenError,
+            ai_strategy.LabError) as e:
+        print(f"Error: {e}")
+        return
+    print()
+    for line in ai_strategy.format_lab_result(result):
+        print(line)
+    top = result['leaderboard'][0]
+    top['coin'] = coin
+    answer = input(f"\nSave top strategy '{top['name']}' to your "
+                   f"portfolio? [y/N] ")
+    if answer.strip().lower() in ('y', 'yes'):
+        record = ai_strategy.save_strategy(portfolio, top)
+        save_portfolio(portfolio)
+        print(f"Saved '{record['name']}'. See it with: "
+              f"python paper_trade.py strategies")
+
+
+def strategies_command(portfolio, args):
+    """List or delete saved Strategy Lab strategies."""
+    import ai_strategy
+    if args and args[0].lower() in ('delete', 'remove') and len(args) == 2:
+        try:
+            record = ai_strategy.delete_strategy(portfolio, args[1])
+        except ValueError as e:
+            print(f"Error: {e}")
+            return
+        save_portfolio(portfolio)
+        print(f"Deleted saved strategy '{record['name']}'.")
+        return
+    saved = ai_strategy.list_strategies(portfolio)
+    if not saved:
+        print("No saved strategies yet. Run the lab: "
+              "python paper_trade.py lab BTC ollama 3 "
+              "\"beat buy-and-hold with lower drawdown\"")
+        return
+    print(f"Saved strategies ({len(saved)}):")
+    for i, record in enumerate(saved, 1):
+        stats = []
+        if record.get('coin'):
+            stats.append(record['coin'])
+        if record.get('in_sample_pct') is not None:
+            stats.append(f"in-sample {record['in_sample_pct']:+.2f}%")
+        if record.get('out_of_sample_pct') is not None:
+            stats.append(f"out-of-sample "
+                         f"{record['out_of_sample_pct']:+.2f}%")
+        if record.get('overfit'):
+            stats.append("⚠ overfit?")
+        suffix = f"  ({', '.join(stats)})" if stats else ""
+        print(f"  {i}. {record['name']}{suffix}")
+        print(f"     {record.get('description', '')}")
+    print("Delete with: python paper_trade.py strategies delete <number>")
+
+
 def main():
     portfolio = load_portfolio()
     save_portfolio(portfolio)
@@ -2027,6 +2118,10 @@ def main():
         value_history_command(portfolio)
     elif command == 'backtest':
         backtest_command(portfolio, args)
+    elif command == 'lab':
+        lab_command(portfolio, args)
+    elif command == 'strategies':
+        strategies_command(portfolio, args)
     elif command == 'price':
         coin_map = get_coins(portfolio)
         coin = args[0].upper() if args else default_coin(coin_map)
@@ -2061,7 +2156,9 @@ def main():
               "take-profit [COIN] <dollars> <price> | "
               "trailing-stop [COIN] <dollars> <percent> | "
               "value-history | backtest [COIN] [fast_hours] [slow_hours] | "
-              "backtest rsi [COIN] | backtest sweep [COIN]]")
+              "backtest rsi [COIN] | backtest sweep [COIN] | "
+              "lab [COIN] [ollama|cloudflare|exaone|gemini] [rounds] "
+              "<goal...> | strategies [delete <number>]]")
         print(f"Coins: {', '.join(get_coins(portfolio))}")
 
 

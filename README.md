@@ -64,6 +64,8 @@ cd paper-trading-simulator
 | `python paper_trade.py backtest BTC 24 168` | SMA-crossover backtest on ~30 days of hourly candles vs buy & hold |
 | `python paper_trade.py backtest rsi BTC` | RSI backtest (buy RSI < 30, sell RSI > 70) vs buy & hold |
 | `python paper_trade.py backtest sweep BTC` | Rank fast/slow SMA combinations by backtest return |
+| `python paper_trade.py lab BTC ollama 3 "beat buy-and-hold, low drawdown"` | AI Strategy Lab: AI proposes rule strategies, app backtests them |
+| `python paper_trade.py strategies` | List saved Strategy Lab strategies (`strategies delete <n>` removes one) |
 | `python paper_trade.py value-history` | Summary of recorded portfolio-value snapshots |
 | `python paper_trade.py export` | Write `history.csv`, `report.csv`, and `portfolio.xlsx` (`export history` / `export report` / `export xlsx` for one) |
 | `python paper_trade.py reset` | Start over with fresh $10,000 (asks first; `--yes` skips; coin list kept) |
@@ -164,6 +166,65 @@ alerts, and value snapshots are erased, but your managed coin list is
 kept. It
 asks for confirmation unless you pass `--yes`.
 
+### AI Strategy Lab
+
+`lab [COIN] [backend] [rounds] <goal...>` asks an AI model to develop
+trading strategies for your goal. The AI never writes code and never
+trades — it proposes strategies as **structured rules** in a small JSON
+language, the app validates every rule, backtests each strategy, feeds
+the results back, and the AI proposes an improved, more diverse round.
+After the rounds you get a leaderboard ranked by return minus half the
+max drawdown, fees included.
+
+A strategy is entry conditions (ALL must be true to buy), exit
+conditions (ANY true sells), optional stop-loss / take-profit /
+trailing-stop percents, and a position size (10–100% of cash).
+Conditions use indicators — `rsi`, `sma`, `ema`, `price`,
+`volume_ratio` (volume vs its own average) — with `<`, `>`,
+`crosses_above`, `crosses_below`, against a number or another
+indicator, windows in hours (2–336). For example: buy when RSI(14)
+below 35 AND price above SMA(168); sell when RSI(14) above 65 OR
+trailing stop 8%.
+
+**Overfitting guard:** strategies are developed on the first 70% of
+~30 days of hourly candles. The top 3 are then validated on the
+held-out last 30% — data the AI never saw — and flagged with an
+overfit warning when they made money in-sample but trail buy-and-hold
+(the development candles seed the indicators for that validation, so
+a long-window strategy like price-vs-SMA(336) can trade from the
+first held-out candle instead of waiting for its window to fill)
+badly out-of-sample. Best-of-many on one month is mostly luck; the
+held-out column is the honest one, and even it does not predict the
+future.
+
+**Backends** (switchable; all OpenAI-style chat endpoints, keys read
+only from environment variables, never stored in code):
+
+| Backend | Setup |
+|---|---|
+| `ollama` (default) | Local, free, no key. Install Ollama, then once: `ollama pull qwen3.5:4b`. Override the model with the `OLLAMA_MODEL` env var. |
+| `cloudflare` | Llama 3.3 70B via the ai-translator Worker. Set `CLOUDFLARE_API_TOKEN`. |
+| `exaone` | K-EXAONE 2.5. Set `EXAONE_API_KEY` (keys expire after 30 days). |
+| `gemini` | Gemini. Set `GEMINI_API_KEY`. |
+
+In PowerShell, set a key for the session with
+`$env:CLOUDFLARE_API_TOKEN = 'your-key'` (or persist it via
+`setx CLOUDFLARE_API_TOKEN your-key`, then open a new terminal).
+Model overrides: `CLOUDFLARE_MODEL`, `EXAONE_MODEL`, `GEMINI_MODEL`.
+
+Examples:
+
+```powershell
+python paper_trade.py lab BTC ollama 3 "beat buy-and-hold with lower drawdown"
+python paper_trade.py lab ETH cloudflare 2 "mean reversion, few trades"
+python paper_trade.py strategies
+```
+
+The CLI offers to save the winning strategy; saved strategies live in
+`portfolio.json` (already git-ignored) and are listed by `strategies`.
+The GUI's **Lab** tab does the same with a goal box, backend dropdown,
+and rounds selector, streaming progress while it runs.
+
 ## GUI
 
 ```powershell
@@ -192,11 +253,15 @@ A dark-themed Tkinter window with:
   current candle stretches live with the price stream
 - An allocation donut under the trade panel — cash vs each coin, with a
   percent legend, updated on every refresh
-- History, Report, Orders, Alerts, Coins, Backtest, and Value tabs
+- History, Report, Orders, Alerts, Coins, Backtest, Value, and
+  Lab tabs
   with a scrollbar; the Backtest tab runs an SMA crossover (fast/slow
   hours), an RSI strategy, or a parameter sweep on the selected coin
   and compares with buy & hold, fees, drawdown, and Sharpe included;
   the Value tab charts your recorded portfolio value over time;
+  the Lab tab runs the AI Strategy Lab (goal box, backend dropdown,
+  rounds selector, live progress, leaderboard with out-of-sample
+  validation, Save top strategy button);
   the Coins tab lists your coins with a symbol/pair form and
   Add / Update / Remove / Reset buttons — click a coin
   in the list to fill the form;
@@ -220,7 +285,8 @@ Portfolio state lives in a local `portfolio.json` file, created on first
 run with $10,000 cash and no holdings. Every buy and sell is recorded in
 its `history` list, including the fee; pending limit orders and price
 alerts live in its `orders` and `alerts` lists; value snapshots live
-in its `value_history` list; and your managed coin
+in its `value_history` list; saved Strategy Lab strategies
+live in its `strategies` list; and your managed coin
 list lives in its `coins` table. Saves are atomic (written to a temp
 file, then swapped into place) and the previous good copy is kept as
 `portfolio.json.bak`; if `portfolio.json` is ever corrupted, the
@@ -245,7 +311,8 @@ The tests cover trade fees, limit-order reservation/fill/cancel,
 protective orders (stop-loss/take-profit/trailing stop), price alerts,
 coin management (add/update/remove/reset and its safeguards),
 allocation, value snapshots, reset/export, SMA/RSI backtests and the
-parameter sweep, chart indicators, the report math, atomic saves with
+parameter sweep, Strategy Lab rule validation/backtesting/
+loop (AI replies mocked), chart indicators, the report math, atomic saves with
 backup recovery, live-stream message parsing, and old portfolio files. They pass prices in directly
 or mock Kraken's replies, so they need no network and never touch your
 real `portfolio.json`.

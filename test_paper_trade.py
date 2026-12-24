@@ -840,3 +840,306 @@ class TestBacktestUpgrades(unittest.TestCase):
         self.assertEqual(returns, sorted(returns, reverse=True))
         lines = pt.format_sweep('BTC', results)
         self.assertIn('SMA sweep BTC', lines[0])
+
+
+import ai_strategy as ai
+
+
+def make_candles(closes, volume=10.0):
+    return [{'open': c, 'high': c * 1.001, 'low': c * 0.999,
+             'close': c, 'volume': volume} for c in closes]
+
+
+GOOD_STRATEGY = {
+    'name': 'RSI dip buyer',
+    'entry': [{'indicator': 'rsi', 'window': 14, 'op': '<', 'value': 35},
+              {'indicator': 'price', 'op': '>',
+               'compare_indicator': 'sma', 'compare_window': 168}],
+    'exit': [{'indicator': 'rsi', 'window': 14, 'op': '>', 'value': 65}],
+    'trailing_stop_pct': 8,
+    'position_pct': 50,
+}
+
+
+class TestStrategyValidation(unittest.TestCase):
+    def test_accepts_and_cleans(self):
+        cleaned = ai.validate_strategy(GOOD_STRATEGY)
+        self.assertEqual(cleaned['name'], 'RSI dip buyer')
+        self.assertEqual(cleaned['position_pct'], 50.0)
+        self.assertIsNone(cleaned['stop_loss_pct'])
+        self.assertIn('RSI(14) below 35', ai.describe_strategy(cleaned))
+        self.assertIn('trailing stop 8%', ai.describe_strategy(cleaned))
+
+    def test_rejects_bad_strategies(self):
+        bad = [
+            'not a dict',
+            {'entry': []},
+            {'entry': [{'indicator': 'macd', 'op': '<', 'value': 1}],
+             'exit': [{'indicator': 'rsi', 'window': 14, 'op': '>',
+                       'value': 70}]},
+            {'entry': [{'indicator': 'rsi', 'window': 9999, 'op': '<',
+                        'value': 30}],
+             'stop_loss_pct': 5},
+            {'entry': [{'indicator': 'rsi', 'window': 14, 'op': '<',
+                        'value': 300}],
+             'stop_loss_pct': 5},
+            {'entry': [{'indicator': 'price', 'op': '>', 'value': 1}]},
+            {'entry': [{'indicator': 'price', 'op': '>', 'value': 1}],
+             'stop_loss_pct': 5, 'position_pct': 500},
+            {'entry': [{'indicator': 'price', 'op': '~~', 'value': 1}],
+             'stop_loss_pct': 5},
+            {'entry': [{'indicator': 'sma', 'window': 24,
+                        'op': 'crosses_above', 'value': 1,
+                        'compare_indicator': 'sma',
+                        'compare_window': 168}],
+             'stop_loss_pct': 5},
+        ]
+        for obj in bad:
+            with self.assertRaises(ValueError, msg=repr(obj)):
+                ai.validate_strategy(obj)
+
+
+class TestBacktestStrategy(unittest.TestCase):
+    def test_entry_exit_and_fees(self):
+        closes = [100.0] * 5 + [110.0, 120.0, 130.0, 90.0]
+        result = ai.backtest_strategy(make_candles(closes), {
+            'name': 'trend',
+            'entry': [{'indicator': 'price', 'op': '>', 'value': 105}],
+            'exit': [{'indicator': 'price', 'op': '>', 'value': 125}]})
+        self.assertEqual([t['action'] for t in result['trades']],
+                         ['buy', 'sell'])
+        self.assertEqual(result['trades'][0]['price'], 110.0)
+        self.assertEqual(result['trades'][1]['price'], 130.0)
+        self.assertGreater(result['return_pct'], 15)
+        self.assertFalse(result['still_holding'])
+
+    def test_stop_loss_fills_intra_candle(self):
+        candles = make_candles([100.0, 101.0, 102.0, 103.0])
+        candles[2] = {'open': 102.0, 'high': 103.0, 'low': 90.0,
+                      'close': 102.0, 'volume': 10.0}  # wick through stop
+        result = ai.backtest_strategy(candles, {
+            'name': 'stopped',
+            'entry': [{'indicator': 'price', 'op': '>', 'value': 100.5}],
+            'exit': [], 'stop_loss_pct': 5})
+        sells = [t for t in result['trades'] if t['action'] == 'sell']
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(sells[0]['reason'], 'stop-loss')
+        self.assertAlmostEqual(sells[0]['price'], 101.0 * 0.95)
+
+    def test_trailing_stop_tracks_peak(self):
+        closes = [100.0, 110.0, 120.0, 130.0, 120.0, 110.0]
+        result = ai.backtest_strategy(make_candles(closes), {
+            'name': 'trail',
+            'entry': [{'indicator': 'price', 'op': '>', 'value': 105}],
+            'exit': [], 'trailing_stop_pct': 10})
+        sells = [t for t in result['trades'] if t['action'] == 'sell']
+        self.assertEqual(sells[0]['reason'], 'trailing stop')
+        # Peak 130 (high 130.13 with the test wick), trail at -10%.
+        self.assertAlmostEqual(sells[0]['price'], 130.13 * 0.9, places=2)
+
+    def test_position_pct_limits_exposure(self):
+        closes = [100.0, 110.0, 121.0]
+        half = ai.backtest_strategy(make_candles(closes), {
+            'name': 'half', 'position_pct': 50,
+            'entry': [{'indicator': 'price', 'op': '>', 'value': 105}],
+            'exit': [{'indicator': 'price', 'op': '>', 'value': 115}]})
+        # Half the cash rides a +10% move, minus fees: ~+4.7%.
+        self.assertAlmostEqual(half['return_pct'], 4.74, delta=0.1)
+
+    def test_no_lookahead_crossover(self):
+        # SMA(2) crosses above SMA(3) only once the rise is visible;
+        # the buy must not happen on the flat candles before it.
+        closes = [100.0] * 6 + [101.0, 103.0, 106.0, 110.0]
+        result = ai.backtest_strategy(make_candles(closes), {
+            'name': 'cross',
+            'entry': [{'indicator': 'sma', 'window': 2,
+                       'op': 'crosses_above',
+                       'compare_indicator': 'sma', 'compare_window': 3}],
+            'exit': [], 'take_profit_pct': 50})
+        buys = [t for t in result['trades'] if t['action'] == 'buy']
+        self.assertTrue(buys)
+        self.assertGreaterEqual(buys[0]['index'], 6)
+
+
+    def test_warmup_candles_seed_long_windows(self):
+        # A 336h SMA cannot exist inside a 217-candle held-out slice,
+        # so without warm-up the strategy never trades out-of-sample.
+        closes = [100 + i * 0.1 for i in range(721)]
+        candles = make_candles(closes)
+        dev, held_out = candles[:504], candles[504:]
+        strategy = {
+            'name': 'long trend',
+            'entry': [{'indicator': 'price', 'op': '>',
+                       'compare_indicator': 'sma',
+                       'compare_window': 336}],
+            'exit': [], 'take_profit_pct': 50}
+        blind = ai.backtest_strategy(held_out, strategy)
+        self.assertEqual(blind['trade_count'], 0)
+        warmed = ai.backtest_strategy(held_out, strategy,
+                                      warmup_candles=dev)
+        buys = [t for t in warmed['trades'] if t['action'] == 'buy']
+        self.assertEqual(len(buys), 1)
+        # Trades from the first held-out candle; equity/return cover
+        # only the held-out slice, not the warm-up.
+        self.assertEqual(buys[0]['index'], 0)
+        self.assertEqual(warmed['candles'], len(held_out))
+        self.assertGreater(warmed['return_pct'], 10)
+
+    def test_warmup_does_not_trade_or_count_equity(self):
+        # Entry condition already true throughout the warm-up: the
+        # buy must still wait for the first counted candle.
+        candles = make_candles([100.0] * 10 + [110.0, 120.0, 130.0])
+        result = ai.backtest_strategy(
+            candles[10:], {
+                'name': 'trend',
+                'entry': [{'indicator': 'price', 'op': '>', 'value': 90}],
+                'exit': [{'indicator': 'price', 'op': '>',
+                          'value': 125}]},
+            warmup_candles=candles[:10])
+        self.assertEqual(
+            [(t['action'], t['index'], t['price'])
+             for t in result['trades']],
+            [('buy', 0, 110.0), ('sell', 2, 130.0)])
+
+
+class TestParseStrategies(unittest.TestCase):
+    def test_fences_and_prose(self):
+        text = ('Here are my ideas:\n```json\n'
+                '[{"name": "A", "entry": [], "exit": []}]\n```\n'
+                'Hope that helps!')
+        parsed = ai.parse_strategies(text)
+        self.assertEqual(parsed[0]['name'], 'A')
+
+    def test_no_array_raises(self):
+        with self.assertRaises(ai.LabError):
+            ai.parse_strategies('I cannot help with that.')
+        with self.assertRaises(ai.LabError):
+            ai.parse_strategies('')
+
+
+class TestRunLab(unittest.TestCase):
+    def test_loop_leaderboard_and_validation(self):
+        # Rise, dip, rise: strategies get varied results; one invalid
+        # proposal in round 1 must be recorded, not fatal.
+        closes = ([100 + i * 0.5 for i in range(140)]
+                  + [170 - i * 0.8 for i in range(60)])
+        candles = make_candles(closes)
+        replies = [
+            json.dumps([
+                {'name': 'Bad one', 'entry': [
+                    {'indicator': 'nope', 'op': '<', 'value': 1}],
+                 'stop_loss_pct': 5},
+                {'name': 'Trend rider', 'entry': [
+                    {'indicator': 'sma', 'window': 12,
+                     'op': 'crosses_above', 'compare_indicator': 'sma',
+                     'compare_window': 48}],
+                 'exit': [{'indicator': 'sma', 'window': 12,
+                           'op': 'crosses_below',
+                           'compare_indicator': 'sma',
+                           'compare_window': 48}]},
+            ]),
+            json.dumps([
+                {'name': 'Dip buyer', 'entry': [
+                    {'indicator': 'rsi', 'window': 14, 'op': '<',
+                     'value': 40}],
+                 'exit': [{'indicator': 'rsi', 'window': 14, 'op': '>',
+                           'value': 60}],
+                 'stop_loss_pct': 10},
+            ]),
+        ]
+        prompts = []
+
+        def fake_chat(backend, messages):
+            prompts.append(messages[-1]['content'])
+            return replies[len(prompts) - 1]
+
+        progress = []
+        result = ai.run_lab('test goal', 'BTC', candles, rounds=2,
+                            proposals_per_round=2, chat_fn=fake_chat,
+                            progress=progress.append)
+        self.assertEqual(len(result['invalid']), 1)
+        self.assertEqual(len(result['leaderboard']), 2)
+        scores = [e['score'] for e in result['leaderboard']]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+        for entry in result['leaderboard']:
+            self.assertIn('out_of_sample', entry)
+            self.assertIn('overfit', entry)
+        self.assertEqual(result['split']['dev_candles'], 140)
+        # Round 2 prompt carries round 1 results back to the AI.
+        self.assertIn('Trend rider', prompts[1])
+        self.assertIn('INVALID Bad one', prompts[1])
+        self.assertTrue(any('Round 1/2' in line for line in progress))
+        lines = ai.format_lab_result(result)
+        self.assertTrue(any('out-of-sample' in line for line in lines))
+
+
+class TestBackends(unittest.TestCase):
+    def test_missing_key_error_names_env_var(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ai.LabError) as ctx:
+                ai.backend_config('cloudflare')
+        self.assertIn('CLOUDFLARE_API_TOKEN', str(ctx.exception))
+
+    def test_ollama_needs_no_key_and_model_override(self):
+        with patch.dict(os.environ, {'OLLAMA_MODEL': 'llama3.1:8b'},
+                        clear=True):
+            base_url, model, key = ai.backend_config('ollama')
+        self.assertEqual(base_url, 'http://localhost:11434/v1')
+        self.assertEqual(model, 'llama3.1:8b')
+        self.assertIsNone(key)
+
+    def test_chat_posts_openai_shape(self):
+        response = Mock(status_code=200)
+        response.json.return_value = {
+            'choices': [{'message': {'content': '[]'}}]}
+        with patch.dict(os.environ, {'EXAONE_API_KEY': 'test-key'},
+                        clear=True), \
+                patch.object(ai.requests, 'post',
+                             return_value=response) as post:
+            text = ai.chat('exaone', [{'role': 'user', 'content': 'hi'}])
+        self.assertEqual(text, '[]')
+        url = post.call_args[0][0]
+        self.assertEqual(url, 'https://api.exaone.ai/v1/chat/completions')
+        self.assertEqual(post.call_args[1]['json']['model'],
+                         'k-exaone_v2.5')
+        self.assertEqual(
+            post.call_args[1]['headers']['Authorization'],
+            'Bearer test-key')
+
+
+class TestSavedStrategies(unittest.TestCase):
+    def test_round_trip_and_delete(self):
+        portfolio = fresh_portfolio()
+        record = ai.save_strategy(portfolio, {
+            'strategy': GOOD_STRATEGY, 'coin': 'BTC',
+            'in_sample': {'return_pct': 12.0},
+            'out_of_sample': {'return_pct': 3.0}, 'overfit': False})
+        self.assertEqual(record['name'], 'RSI dip buyer')
+        self.assertEqual(len(ai.list_strategies(portfolio)), 1)
+        # Saving the same name replaces, not duplicates.
+        ai.save_strategy(portfolio, GOOD_STRATEGY)
+        self.assertEqual(len(ai.list_strategies(portfolio)), 1)
+        deleted = ai.delete_strategy(portfolio, 1)
+        self.assertEqual(deleted['name'], 'RSI dip buyer')
+        self.assertEqual(ai.list_strategies(portfolio), [])
+        with self.assertRaises(ValueError):
+            ai.delete_strategy(portfolio, 'nope')
+
+    def test_reset_clears_strategies(self):
+        portfolio = fresh_portfolio()
+        ai.save_strategy(portfolio, GOOD_STRATEGY)
+        pt.reset_portfolio(portfolio)
+        self.assertEqual(portfolio['strategies'], [])
+
+
+class TestLabCliParsing(unittest.TestCase):
+    def test_parse_lab_args_flexible(self):
+        coin_map = pt.get_coins(fresh_portfolio())
+        coin, backend, rounds, goal = pt.parse_lab_args(
+            ['ETH', 'cloudflare', '2', 'beat', 'the', 'market'], coin_map)
+        self.assertEqual((coin, backend, rounds),
+                         ('ETH', 'cloudflare', 2))
+        self.assertEqual(goal, 'beat the market')
+        coin, backend, rounds, goal = pt.parse_lab_args([], coin_map)
+        self.assertEqual((backend, rounds), ('ollama', 3))
+        self.assertTrue(goal)
