@@ -13,16 +13,16 @@ coin Kraken lists against USD can be traded, charted, and alerted on.
 ## Requirements
 
 - Python 3
-- The `requests` and `websocket-client` libraries:
+- The `requests`, `websocket-client`, and `customtkinter` libraries:
 
 ```powershell
 pip install -r requirements.txt
 ```
 
-(`websocket-client` powers the GUI's live price stream. Without it the
-GUI still works, falling back to refreshing prices every 30 seconds.)
-
-The GUI uses Tkinter, which ships with Python on Windows.
+(`websocket-client` powers the GUIs' live price stream. Without it a
+GUI still works, falling back to refreshing prices every 30 seconds.
+`customtkinter` is only needed for the CustomTkinter GUI below; the
+Tkinter GUI uses Tkinter, which ships with Python on Windows.)
 
 ## Getting started
 
@@ -134,7 +134,7 @@ BTC as `$46,747.30`, ADA as `$0.1340`, SHIB as `$0.00000332`.
 
 `allocation` breaks the portfolio into cash (including cash reserved
 by limit orders) and each coin held, as value and percent — the same
-numbers behind the GUI donut.
+numbers behind the GUI allocation chart.
 
 `backtest [COIN] [fast_hours] [slow_hours]` replays a simple
 moving-average crossover over about 30 days of Kraken hourly candles:
@@ -226,7 +226,10 @@ stop 8%. The prompt warns the AI that crossover entries
 (`crosses_above`) fire once and suit slow trend strategies, while
 state entries (`sma 100 > sma 150`) re-buy immediately after a
 stop-loss exit while the state still holds — churn that turned a
-−4% crossover strategy into −39% in testing.
+−4% crossover strategy into −39% in testing — and never to AND two
+`crosses_*` entry conditions together: both crosses would have to
+happen on the exact same candle, so such strategies almost never
+trade (one cross as the trigger plus state filters instead).
 
 **Overfitting guard:** strategies are developed on the first 70% of
 the candles (~504 hourly or daily candles either way). The top 5
@@ -236,12 +239,12 @@ never saw (the development candles seed the indicators for that
 validation, so a long-window strategy like price-vs-SMA(336) can
 trade from the first held-out candle instead of waiting for its
 window to fill). A strategy earns an overfit warning only when it
-made money in-sample and then lost money out-of-sample, or its
-drawdown blew up there (more than double, and at least 10 points
-worse). Merely trailing buy-and-hold on unseen data is not flagged:
-a capital-preservation strategy that stays positive with small
-drawdown in both periods is doing its job even when holding would
-have made more. Best-of-many on one month is mostly luck; the
+made money in-sample and then lost money out-of-sample *and* did
+worse than buy-and-hold there, or its drawdown blew up there (more
+than double, and at least 10 points worse). Losing a little while
+buy-and-hold cratered is not flagged — −5.6% out-of-sample against
+buy-and-hold −36% is a capital-preservation strategy doing exactly
+its job — and neither is merely trailing a rising buy-and-hold. Best-of-many on one month is mostly luck; the
 held-out column is the honest one, and even it does not predict the
 future.
 
@@ -250,9 +253,13 @@ future.
 5 other liquid coins (for a BTC run: ETH, SOL, ADA, XRP, DOGE) at
 the same interval, on each coin's own held-out last 30% with its
 development slice seeding indicators. The leaderboard shows a
-compact line per strategy — median return across coins, worst coin,
-how many coins it beat buy-and-hold on, how many were positive —
-plus one detail line per coin. A coin that fails to fetch is
+compact line per strategy — median return, worst coin, how many
+coins it beat buy-and-hold on, how many were positive, and
+`traded X/5` — plus one detail line per coin. The median/worst/
+beat/positive figures count only coins the strategy actually
+traded on: a never-traded coin sits at 0.00%, which would
+otherwise flatter the median and count as "beat buy-and-hold" in
+any downtrend. A coin that fails to fetch is
 skipped with a note, never fatal. This answers "does it generalize
 or was it tuned to one coin's month?" It is **report-only for
 now**: the ranking score does not use multi-coin results (folding
@@ -281,25 +288,48 @@ python paper_trade.py lab BTC ollama 3 "beat buy-and-hold with lower drawdown"
 python paper_trade.py lab ETH cloudflare 2 "mean reversion, few trades"
 python paper_trade.py lab BTC cloudflare 5 daily "lose less than buy-and-hold in downtrends"
 python paper_trade.py lab BTC cloudflare 5 daily single "same, but skip the multi-coin check"
+python paper_trade.py lab BTC cloudflare 5 daily save-rank=5 "lose less than buy-and-hold in downtrends"
 python paper_trade.py strategies
 ```
 
-The CLI offers to save the winning strategy; saved strategies live in
+The CLI offers to save the winning strategy — or, with the
+`save-rank=N` token before the goal, saves leaderboard rank N
+directly with no prompt (the best generalizer by multi-coin median
+is not always #1). Saved strategies live in
 `portfolio.json` (already git-ignored) and are listed by `strategies`
 with their interval (strategies saved before daily mode existed show
 as hourly) and their multi-coin summary when the run checked other
-coins. The GUI's **Lab** tab does the same with a goal box,
+coins. The GUI's **Lab** tab does the same — a **Save rank #**
+selector next to the **Save strategy #N** button keeps any rank,
+and stays enabled so several ranks can be saved from one board —
+with a goal box,
 backend dropdown, rounds selector, an Hourly/Daily candles
 selector, and a Multi-coin check checkbox (on by default),
 streaming progress while it runs.
 
 ## GUI
 
+Two GUIs, same features, same `portfolio.json` — use either, or both:
+
 ```powershell
-python paper_trade_gui.py
+python paper_trade_ctk.py   # CustomTkinter (modern rounded widgets)
+python paper_trade_gui.py   # Tkinter (no extra install)
 ```
 
-A dark-themed Tkinter window with:
+The CustomTkinter GUI (`paper_trade_ctk.py`, needs
+`pip install customtkinter` — included in `requirements.txt`) is the
+full-featured one: live price stream, limit/protective orders, price
+alerts, coin management, backtesting, value history, and the AI
+Strategy Lab with Save rank #N, in rounded dark cards with an
+allocation bar chart and native selectable/copyable text in every tab
+(Ctrl+A / Ctrl+C; refreshes never clobber your selection). Buy/Sell
+ask for confirmation first. Set `PAPER_TRADE_PORTFOLIO` to point it
+at a different portfolio file (e.g. a copy) if you want to try it
+without touching your real paper portfolio.
+
+The Tkinter GUI (`paper_trade_gui.py`) is the no-dependency fallback
+with the same feature set (allocation shown as a donut). Either way,
+you get a dark-themed window with:
 
 - Total portfolio value, profit/loss (with percent), and cash at the top
 - A holdings table — one row per coin with amount, live price, 24-hour
@@ -319,8 +349,9 @@ A dark-themed Tkinter window with:
   a mouse crosshair reading out the hovered candle's open/high/low/
   close and volume. High, low, and percent change are shown, and the
   current candle stretches live with the price stream
-- An allocation donut under the trade panel — cash vs each coin, with a
-  percent legend, updated on every refresh
+- An allocation chart under the trade panel — cash vs each coin, with
+  percents and values, updated on every refresh (bars in the
+  CustomTkinter GUI, a donut in the Tkinter GUI)
 - History, Report, Orders, Alerts, Coins, Backtest, Value, and
   Lab tabs
   with a scrollbar; the Backtest tab runs an SMA crossover (fast/slow
@@ -331,8 +362,9 @@ A dark-themed Tkinter window with:
   rounds and Hourly/Daily candles selectors, a multi-coin
   check checkbox, live progress with
   per-round accepted/rejected diagnostics, leaderboard with
-  out-of-sample validation, Save top strategy and Copy results
-  buttons; Ctrl+A/Ctrl+C copy any list);
+  out-of-sample validation, a Save rank # selector with Save
+  strategy #N and Copy results buttons; Ctrl+A/Ctrl+C copy any
+  list);
   the Coins tab lists your coins with a symbol/pair form and
   Add / Update / Remove / Reset buttons — click a coin
   in the list to fill the form;
@@ -340,7 +372,7 @@ A dark-themed Tkinter window with:
 - Export (CSV + .xlsx) and Reset buttons in the header (Reset asks for
   confirmation and keeps your coin list)
 - A live price stream over Kraken's public WebSocket feed: prices,
-  holdings, the allocation donut, and the chart's current point update
+  holdings, the allocation chart, and the chart's current point update
   as trades happen, and limit orders/alerts are checked on every tick.
   The status bar shows ● LIVE while connected and ○ polling if the
   stream drops (it reconnects automatically, with the 30-second REST
