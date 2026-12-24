@@ -1369,20 +1369,21 @@ class TestSavedStrategies(unittest.TestCase):
 class TestLabCliParsing(unittest.TestCase):
     def test_parse_lab_args_flexible(self):
         coin_map = pt.get_coins(fresh_portfolio())
-        coin, backend, rounds, interval, goal = pt.parse_lab_args(
+        coin, backend, rounds, interval, multi, goal = pt.parse_lab_args(
             ['ETH', 'cloudflare', '2', 'beat', 'the', 'market'], coin_map)
         self.assertEqual((coin, backend, rounds, interval),
                          ('ETH', 'cloudflare', 2, 'hourly'))
         self.assertEqual(goal, 'beat the market')
-        coin, backend, rounds, interval, goal = pt.parse_lab_args(
+        coin, backend, rounds, interval, multi, goal = pt.parse_lab_args(
             [], coin_map)
         self.assertEqual((backend, rounds, interval),
                          ('ollama', 3, 'hourly'))
+        self.assertTrue(multi)  # multi-coin check defaults on
         self.assertTrue(goal)
 
     def test_parse_lab_args_daily_interval(self):
         coin_map = pt.get_coins(fresh_portfolio())
-        coin, backend, rounds, interval, goal = pt.parse_lab_args(
+        coin, backend, rounds, interval, multi, goal = pt.parse_lab_args(
             ['BTC', 'cloudflare', '5', 'daily', 'lose', 'less'],
             coin_map)
         self.assertEqual((coin, backend, rounds, interval),
@@ -1390,10 +1391,10 @@ class TestLabCliParsing(unittest.TestCase):
         self.assertEqual(goal, 'lose less')
         # Interval token works in any pre-goal position; explicit
         # hourly too. 'daily' inside the goal text stays goal text.
-        _, _, _, interval, goal = pt.parse_lab_args(
+        _, _, _, interval, _, goal = pt.parse_lab_args(
             ['daily', 'ETH', 'goal', 'words'], coin_map)
         self.assertEqual(interval, 'daily')
-        _, _, _, interval, goal = pt.parse_lab_args(
+        _, _, _, interval, _, goal = pt.parse_lab_args(
             ['ETH', 'hourly', 'check', 'daily', 'trend'], coin_map)
         self.assertEqual(interval, 'hourly')
         self.assertEqual(goal, 'check daily trend')
@@ -1577,3 +1578,141 @@ class TestLabDailyMode(unittest.TestCase):
                          '2024-01-01 to 2024-10-26')
         lines = ai.format_lab_result(result)
         self.assertIn('Covering 2024-01-01 to 2024-10-26', lines[1])
+
+
+class TestLabMultiCoin(unittest.TestCase):
+    """Multi-coin generalization check on validated strategies."""
+
+    def _strategy(self):
+        return {'name': 'Always in',
+                'entry': [{'indicator': 'price', 'op': '>',
+                           'value': 1}],
+                'stop_loss_pct': 90, 'position_pct': 100}
+
+    def test_default_coins_exclude_origin(self):
+        self.assertEqual(ai.default_validate_coins('BTC'),
+                         ['ETH', 'SOL', 'ADA', 'XRP', 'DOGE'])
+        self.assertEqual(ai.default_validate_coins('ETH'),
+                         ['BTC', 'SOL', 'ADA', 'XRP', 'DOGE'])
+        self.assertNotIn('SOL', ai.default_validate_coins('sol'))
+
+    def test_summary_math(self):
+        results = [
+            {'coin': 'ETH', 'return_pct': 10.0, 'buy_hold_pct': 5.0},
+            {'coin': 'SOL', 'return_pct': -8.0, 'buy_hold_pct': -20.0},
+            {'coin': 'ADA', 'return_pct': 2.0, 'buy_hold_pct': 4.0},
+            {'coin': 'XRP', 'return_pct': -1.0, 'buy_hold_pct': 0.0},
+        ]
+        summary = ai.multi_coin_summary(results)
+        self.assertEqual(summary['median_return_pct'], 0.5)
+        self.assertEqual(summary['worst_coin'], 'SOL')
+        self.assertEqual(summary['worst_return_pct'], -8.0)
+        self.assertEqual(summary['beat_buy_hold'], 2)
+        self.assertEqual(summary['positive'], 2)
+        self.assertEqual(summary['total'], 4)
+        self.assertIsNone(ai.multi_coin_summary([]))
+
+    def test_run_lab_multi_coin_with_fetch_failure(self):
+        candles = make_candles([100 + i * 0.5 for i in range(200)])
+        other = {
+            'ETH': make_candles([50 + i * 0.25 for i in range(200)]),
+            'SOL': make_candles([200 - i * 0.5 for i in range(200)]),
+            'ADA': make_candles([10.0] * 200),
+            'DOGE': make_candles([20 + i * 0.05 for i in range(200)]),
+        }
+        fetched = []
+
+        def fake_fetch(coin, minutes):
+            fetched.append((coin, minutes))
+            if coin == 'XRP':
+                raise RuntimeError('Kraken said no')
+            return other[coin]
+
+        prompts = []
+
+        def fake_chat(backend, messages):
+            prompts.append(messages[-1]['content'])
+            return json.dumps([self._strategy()])
+
+        progress = []
+        result = ai.run_lab(
+            'goal', 'BTC', candles, rounds=1, proposals_per_round=1,
+            chat_fn=fake_chat, progress=progress.append,
+            interval='daily', validate_coins=True,
+            fetch_fn=fake_fetch)
+        self.assertEqual(result['validate_coins'],
+                         ['ETH', 'SOL', 'ADA', 'XRP', 'DOGE'])
+        # Each other coin fetched once, at the daily interval.
+        self.assertEqual(sorted(fetched),
+                         [('ADA', 1440), ('DOGE', 1440),
+                          ('ETH', 1440), ('SOL', 1440),
+                          ('XRP', 1440)])
+        entry = result['leaderboard'][0]
+        multi = entry['multi_coin']
+        self.assertEqual([r['coin'] for r in multi['results']],
+                         ['ETH', 'SOL', 'ADA', 'DOGE'])
+        self.assertEqual([s['coin'] for s in multi['skipped']],
+                         ['XRP'])
+        summary = multi['summary']
+        self.assertEqual(summary['total'], 4)
+        self.assertEqual(summary['worst_coin'], 'SOL')
+        # Always-in tracks each coin: beats B&H nowhere by much,
+        # positive only where the coin rose.
+        self.assertEqual(summary['positive'], 2)
+        self.assertTrue(any('Multi-coin check' in line
+                            for line in progress))
+        self.assertTrue(any('XRP: skipped' in line
+                            for line in progress))
+        lines = ai.format_lab_result(result)
+        self.assertTrue(any('multi-coin (ETH/SOL/ADA/DOGE): median'
+                            in line and 'beat B&H' in line
+                            for line in lines))
+        self.assertTrue(any(line.strip().startswith('ETH +')
+                            and 'B&H' in line for line in lines))
+        self.assertTrue(any('XRP skipped' in line for line in lines))
+        # Prompt teaches state vs cross.
+        self.assertIn('fire ONLY on the single candle', prompts[0])
+        self.assertIn('already above', prompts[0])
+        # Saved record carries the summary.
+        portfolio = fresh_portfolio()
+        entry['coin'] = 'BTC'
+        record = ai.save_strategy(portfolio, entry)
+        self.assertEqual(record['multi_coin']['total'], 4)
+        self.assertEqual(record['multi_coin']['worst_coin'], 'SOL')
+        json.dumps(portfolio)  # summary must stay JSON-safe
+
+    def test_multi_coin_off_by_default_and_explicit_list(self):
+        candles = make_candles([100 + i * 0.5 for i in range(200)])
+
+        def boom(coin, minutes):
+            raise AssertionError('must not fetch when off')
+
+        result = ai.run_lab(
+            'goal', 'BTC', candles, rounds=1, proposals_per_round=1,
+            chat_fn=lambda b, m: json.dumps([self._strategy()]),
+            fetch_fn=boom)
+        self.assertEqual(result['validate_coins'], [])
+        self.assertNotIn('multi_coin', result['leaderboard'][0])
+        # Explicit list: origin removed, duplicates dropped.
+        result = ai.run_lab(
+            'goal', 'BTC', candles, rounds=1, proposals_per_round=1,
+            chat_fn=lambda b, m: json.dumps([self._strategy()]),
+            validate_coins=['BTC', 'eth', 'ETH', 'SOL'],
+            fetch_fn=lambda coin, minutes: make_candles(
+                [10 + i * 0.1 for i in range(200)]))
+        self.assertEqual(result['validate_coins'], ['ETH', 'SOL'])
+        self.assertEqual(
+            result['leaderboard'][0]['multi_coin']['summary']
+            ['total'], 2)
+
+    def test_cli_multi_single_tokens(self):
+        coin_map = pt.get_coins(fresh_portfolio())
+        _, _, _, _, multi, goal = pt.parse_lab_args(
+            ['BTC', 'daily', 'single', 'lose', 'less'], coin_map)
+        self.assertFalse(multi)
+        self.assertEqual(goal, 'lose less')
+        _, _, _, _, multi, goal = pt.parse_lab_args(
+            ['multi', 'BTC', 'check', 'single', 'coin'], coin_map)
+        self.assertTrue(multi)
+        # 'single' inside goal text stays goal text.
+        self.assertEqual(goal, 'check single coin')

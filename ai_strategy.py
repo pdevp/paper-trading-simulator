@@ -19,10 +19,12 @@ import json
 import math
 import os
 import re
+import statistics
 
 import requests
 
-from paper_trade import (FEE_RATE, STARTING_CASH, ema_series, rsi_series,
+from paper_trade import (DEFAULT_COINS, FEE_RATE, STARTING_CASH,
+                         ema_series, fetch_candles, rsi_series,
                          sma_series)
 
 # ---------- backends ----------
@@ -772,6 +774,7 @@ A condition is one of:
   {volume_example}
 Indicators: rsi, sma, ema, price, volume_ratio (volume / its window average).
 Operators: "<", ">", "crosses_above", "crosses_below".
+Note: crosses_above/crosses_below fire ONLY on the single candle where the cross happens; use ">" / "<" for a state that is already true (e.g. sma 50 ">" sma 200 means "already above", so it can enter any time that holds).
 Windows are in {spec['unit']}, {MIN_WINDOW}-{spec['max_window']}. At most 4 entry and 4 exit conditions.
 Every strategy needs an exit rule or a stop/take-profit."""
 
@@ -922,9 +925,152 @@ def _candle_date_range(candles):
     return f"{first.isoformat()} to {last.isoformat()}"
 
 
+# ---------- multi-coin validation ----------
+
+MULTI_COIN_CAP = 5
+
+
+def default_validate_coins(coin, cap=MULTI_COIN_CAP):
+    """Liquid majors to cross-check a strategy on: the first `cap`
+    DEFAULT_COINS other than the coin the lab ran on (BTC origin ->
+    ETH, SOL, ADA, XRP, DOGE)."""
+    origin = str(coin).upper()
+    return [symbol for symbol in DEFAULT_COINS
+            if symbol != origin][:cap]
+
+
+def _resolve_validate_coins(validate_coins, coin):
+    """Normalize run_lab's validate_coins argument to a coin list.
+
+    None/False -> [] (off; the GUI and CLI opt in explicitly, so
+    existing callers never fetch extra coins by surprise).
+    True -> the default majors. A list/tuple -> those coins,
+    upper-cased, origin removed, duplicates dropped, capped."""
+    if not validate_coins:
+        return []
+    if validate_coins is True:
+        return default_validate_coins(coin)
+    origin = str(coin).upper()
+    resolved = []
+    for symbol in validate_coins:
+        symbol = str(symbol).upper()
+        if symbol != origin and symbol not in resolved:
+            resolved.append(symbol)
+    return resolved[:MULTI_COIN_CAP]
+
+
+def multi_coin_summary(results):
+    """Aggregate per-coin held-out results into a summary dict.
+
+    results: [{'coin', 'return_pct', 'buy_hold_pct', ...}, ...].
+    Returns None for an empty list. 'beat' counts coins where the
+    strategy's return beat that coin's buy-and-hold."""
+    if not results:
+        return None
+    returns = [r['return_pct'] for r in results]
+    worst = min(results, key=lambda r: r['return_pct'])
+    return {
+        'coins': [r['coin'] for r in results],
+        'median_return_pct': statistics.median(returns),
+        'worst_coin': worst['coin'],
+        'worst_return_pct': worst['return_pct'],
+        'beat_buy_hold': sum(1 for r in results
+                             if r['return_pct'] > r['buy_hold_pct']),
+        'positive': sum(1 for r in results if r['return_pct'] > 0),
+        'total': len(results),
+    }
+
+
+def format_multi_coin(multi):
+    """Leaderboard lines for one strategy's multi-coin check:
+    a compact summary plus one indented detail line per coin."""
+    if not multi:
+        return []
+    summary = multi.get('summary')
+    if not summary:
+        skipped = ', '.join(s['coin'] for s in multi.get('skipped', []))
+        return [f"    multi-coin: no other coin could be checked"
+                + (f" (skipped {skipped})" if skipped else '')]
+    coins = '/'.join(summary['coins'])
+    lines = [f"    multi-coin ({coins}): "
+             f"median {summary['median_return_pct']:+.1f}%, "
+             f"worst {summary['worst_coin']} "
+             f"{summary['worst_return_pct']:+.1f}%, "
+             f"beat B&H {summary['beat_buy_hold']}/{summary['total']}, "
+             f"positive {summary['positive']}/{summary['total']}"]
+    for r in multi['results']:
+        lines.append(f"      {r['coin']} {r['return_pct']:+.2f}% "
+                     f"(B&H {r['buy_hold_pct']:+.2f}%, "
+                     f"drawdown {r['max_drawdown_pct']:.1f}%, "
+                     f"{r['trade_count']} trades)")
+    for s in multi.get('skipped', []):
+        lines.append(f"      {s['coin']} skipped — {s['error']}")
+    return lines
+
+
+def _run_multi_coin(entries, coins, interval, report, fetch_fn,
+                    coin_map):
+    """Backtest each validated entry on other coins' held-out data.
+
+    Each coin is fetched once (same interval); its last 30% is the
+    test period and the first 70% only seeds indicators, starting
+    flat — the same protocol as the origin coin's held-out check.
+    A coin that fails to fetch (or has too little data) is skipped
+    with a note, never fatal. Results land on entry['multi_coin'].
+    Report-only: ranking/score are untouched."""
+    if not entries or not coins:
+        return
+    report(f"Multi-coin check: validating the top {len(entries)} "
+           f"strategies on {', '.join(coins)} "
+           f"(same held-out protocol)...")
+    minutes = INTERVALS[interval]['kraken_minutes']
+    splits = {}
+    skipped = []
+    for symbol in coins:
+        try:
+            if fetch_fn is not None:
+                other = fetch_fn(symbol, minutes)
+            else:
+                other = fetch_candles(symbol, interval=minutes,
+                                      coin_map=coin_map)
+            if len(other) < 100:
+                raise ValueError(
+                    f"only {len(other)} {interval} candles")
+        except Exception as e:  # one bad coin must not kill the run
+            skipped.append({'coin': symbol, 'error': str(e)})
+            report(f"  {symbol}: skipped — {e}")
+        else:
+            split_at = int(len(other) * 0.7)
+            splits[symbol] = (other[:split_at], other[split_at:])
+    for entry in entries:
+        results = []
+        for symbol in coins:
+            if symbol not in splits:
+                continue
+            dev, held_out = splits[symbol]
+            r = backtest_strategy(held_out, entry['strategy'],
+                                  warmup_candles=dev,
+                                  interval=interval)
+            results.append({
+                'coin': symbol,
+                'return_pct': r['return_pct'],
+                'buy_hold_pct': r['buy_hold_pct'],
+                'max_drawdown_pct': r['max_drawdown_pct'],
+                'trade_count': r['trade_count'],
+            })
+        entry['multi_coin'] = {
+            'results': results,
+            'skipped': list(skipped),
+            'summary': multi_coin_summary(results),
+        }
+        for line in format_multi_coin(entry['multi_coin'])[:1]:
+            report(f"  {entry['name']}: {line.strip()}")
+
+
 def run_lab(goal, coin, candles, backend='ollama', rounds=3,
             proposals_per_round=6, chat_fn=None, progress=None,
-            interval='hourly'):
+            interval='hourly', validate_coins=None, fetch_fn=None,
+            coin_map=None):
     """Run the propose -> backtest -> feedback loop.
 
     candles: full candle list at the chosen interval ('hourly'
@@ -937,6 +1083,16 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
     first; the top 5 strategies that actually traded carry
     out-of-sample results + overfit flag), per-round records, and
     split info including the in-sample buy-and-hold return.
+
+    validate_coins: multi-coin generalization check on the
+    validated strategies. None/False (default) is off — the GUI
+    and CLI opt in — True uses the default majors (see
+    default_validate_coins), or pass an explicit coin list.
+    Each other coin is fetched at the same interval and tested on
+    its own held-out last 30% (dev slice seeds indicators).
+    fetch_fn(coin, kraken_minutes) may override candle fetching
+    (tests); coin_map is passed to fetch_candles otherwise.
+    Multi-coin results are report-only; ranking is unchanged.
     """
     interval = normalize_interval(interval)
     if len(candles) < 100:
@@ -1094,6 +1250,8 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
         return {
             'goal': goal, 'coin': coin, 'backend': backend,
             'interval': interval,
+            'validate_coins': _resolve_validate_coins(
+                validate_coins, coin),
             'leaderboard': [],
             'rounds': round_records,
             'invalid': [e for e in history if e.get('error')],
@@ -1124,9 +1282,13 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
         report(f"  {entry['name']}: {oos['return_pct']:+.2f}% "
                f"out-of-sample (buy & hold {oos['buy_hold_pct']:+.2f}%)"
                f"{flag}")
+    other_coins = _resolve_validate_coins(validate_coins, coin)
+    _run_multi_coin(to_validate, other_coins, interval, report,
+                    fetch_fn, coin_map)
     return {
         'goal': goal, 'coin': coin, 'backend': backend,
         'interval': interval,
+        'validate_coins': other_coins,
         'leaderboard': leaderboard,
         'rounds': round_records,
         'invalid': [e for e in history if e.get('error')],
@@ -1151,7 +1313,11 @@ def format_lab_result(result):
              f"held-out candles.{range_text} Ranked by return minus "
              f"half the max drawdown; fees included.{bh_text} "
              f"Strategies that never traded rank last and are not "
-             f"validated."]
+             f"validated."
+             + (" Multi-coin lines are a generalization check on "
+                "other coins' held-out data (report only; ranking "
+                "unchanged)." if result.get('validate_coins')
+                else '')]
     if not result['leaderboard']:
         lines.append("No valid strategies were produced — the AI's "
                      "replies never parsed or never validated. Try "
@@ -1175,6 +1341,7 @@ def format_lab_result(result):
                          f"{reason}")
         lines.append(line)
         lines.append(f"    {entry['description']}")
+        lines.extend(format_multi_coin(entry.get('multi_coin')))
     if result['invalid']:
         lines.append(f"({len(result['invalid'])} invalid proposal(s) "
                      f"were rejected and fed back to the AI.)")
@@ -1204,7 +1371,11 @@ def save_strategy(portfolio, entry):
                   .get('return_pct'),
                   'out_of_sample_pct': (entry.get('out_of_sample') or {})
                   .get('return_pct'),
-                  'overfit': bool(entry.get('overfit'))}
+                  'overfit': bool(entry.get('overfit')),
+                  # Multi-coin generalization summary, if the run
+                  # checked other coins (JSON-safe plain numbers).
+                  'multi_coin': (entry.get('multi_coin') or {})
+                  .get('summary')}
     else:
         interval = normalize_interval(
             entry.get('interval') if isinstance(entry, dict)
@@ -1214,7 +1385,8 @@ def save_strategy(portfolio, entry):
                   'interval': interval,
                   'description': describe_strategy(strategy, interval),
                   'coin': None, 'in_sample_pct': None,
-                  'out_of_sample_pct': None, 'overfit': False}
+                  'out_of_sample_pct': None, 'overfit': False,
+                  'multi_coin': None}
     portfolio['strategies'] = [s for s in portfolio['strategies']
                                if s.get('name') != record['name']]
     portfolio['strategies'].append(record)

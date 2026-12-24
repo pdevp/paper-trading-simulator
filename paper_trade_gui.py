@@ -464,6 +464,16 @@ class PaperTradeApp:
             bg=BG, fg=FG, font=("Segoe UI", 9, "bold"),
             relief='flat', padx=6)
         self.lab_copy_btn.pack(side='left')
+        # Multi-coin generalization check, on by default: the top
+        # validated strategies are also backtested on 5 other
+        # coins' held-out data (report only, ranking unchanged).
+        self.lab_multi_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            lab_btn_row,
+            text="Multi-coin check (top strategies on 5 other coins)",
+            variable=self.lab_multi_var, bg=PANEL, fg=FG,
+            selectcolor=BG, activebackground=PANEL, activeforeground=FG,
+            font=("Segoe UI", 9)).pack(side='left', padx=(10, 0))
 
         list_frame = tk.Frame(right, bg=BG)
         self.list_frame = list_frame
@@ -795,7 +805,9 @@ class PaperTradeApp:
                 "validates the top 5 traded on the held-out 30% —",
                 "strategies that only worked in-sample get an",
                 "overfit warning. Each round reports how many",
-                "proposals were accepted/rejected, and why.",
+                "proposals were accepted/rejected, and why. The",
+                "multi-coin check also tests the top strategies",
+                "on 5 other coins' held-out data.",
                 "",
                 "Candles: Hourly = ~30 days; Daily = ~2 years",
                 "(several market regimes — the sterner test).",
@@ -821,6 +833,13 @@ class PaperTradeApp:
                             f"{record['out_of_sample_pct']:+.2f}%")
                     if record.get('overfit'):
                         stats.append("⚠ overfit?")
+                    multi = record.get('multi_coin')
+                    if multi:
+                        stats.append(
+                            f"multi-coin median "
+                            f"{multi['median_return_pct']:+.1f}%, "
+                            f"beat B&H {multi['beat_buy_hold']}/"
+                            f"{multi['total']}")
                     suffix = f"  ({', '.join(stats)})" if stats else ""
                     lines.append(f"  {i}. {record['name']}{suffix}")
                     lines.append(f"     {record.get('description', '')}")
@@ -1193,6 +1212,7 @@ class PaperTradeApp:
                        if text == label)
         rounds = int(self.lab_rounds_var.get())
         interval = self.lab_interval_var.get().lower()
+        multi = self.lab_multi_var.get()
         coin_map = dict(self.coin_map)
         self.lab_running = True
         self.lab_result = None
@@ -1215,7 +1235,8 @@ class PaperTradeApp:
                     goal, coin, candles, backend=backend, rounds=rounds,
                     progress=lambda line: self.lab_queue.put(
                         ('line', line)),
-                    interval=interval)
+                    interval=interval, validate_coins=multi,
+                    coin_map=coin_map)
                 self.lab_queue.put(('done', result))
             except (requests.exceptions.RequestException, KrakenError,
                     ai_strategy.LabError) as e:

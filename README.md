@@ -169,7 +169,7 @@ asks for confirmation unless you pass `--yes`.
 
 ### AI Strategy Lab
 
-`lab [COIN] [backend] [rounds] [hourly|daily] <goal...>` asks an AI
+`lab [COIN] [backend] [rounds] [hourly|daily] [multi|single] <goal...>` asks an AI
 model to develop
 trading strategies for your goal. The AI never writes code and never
 trades — it proposes strategies as **structured rules** in a small JSON
@@ -231,6 +231,20 @@ have made more. Best-of-many on one month is mostly luck; the
 held-out column is the honest one, and even it does not predict the
 future.
 
+**Multi-coin check** (on by default; GUI checkbox, CLI token
+`single` to disable): each validated strategy is also backtested on
+5 other liquid coins (for a BTC run: ETH, SOL, ADA, XRP, DOGE) at
+the same interval, on each coin's own held-out last 30% with its
+development slice seeding indicators. The leaderboard shows a
+compact line per strategy — median return across coins, worst coin,
+how many coins it beat buy-and-hold on, how many were positive —
+plus one detail line per coin. A coin that fails to fetch is
+skipped with a note, never fatal. This answers "does it generalize
+or was it tuned to one coin's month?" It is **report-only for
+now**: the ranking score does not use multi-coin results (folding
+the median into the score is a possible future option once enough
+runs show how the numbers behave).
+
 **Backends** (switchable; all OpenAI-style chat endpoints, keys read
 only from environment variables, never stored in code):
 
@@ -252,15 +266,18 @@ Examples:
 python paper_trade.py lab BTC ollama 3 "beat buy-and-hold with lower drawdown"
 python paper_trade.py lab ETH cloudflare 2 "mean reversion, few trades"
 python paper_trade.py lab BTC cloudflare 5 daily "lose less than buy-and-hold in downtrends"
+python paper_trade.py lab BTC cloudflare 5 daily single "same, but skip the multi-coin check"
 python paper_trade.py strategies
 ```
 
 The CLI offers to save the winning strategy; saved strategies live in
 `portfolio.json` (already git-ignored) and are listed by `strategies`
 with their interval (strategies saved before daily mode existed show
-as hourly). The GUI's **Lab** tab does the same with a goal box,
-backend dropdown, rounds selector, and an Hourly/Daily candles
-selector, streaming progress while it runs.
+as hourly) and their multi-coin summary when the run checked other
+coins. The GUI's **Lab** tab does the same with a goal box,
+backend dropdown, rounds selector, an Hourly/Daily candles
+selector, and a Multi-coin check checkbox (on by default),
+streaming progress while it runs.
 
 ## GUI
 
@@ -297,7 +314,8 @@ A dark-themed Tkinter window with:
   and compares with buy & hold, fees, drawdown, and Sharpe included;
   the Value tab charts your recorded portfolio value over time;
   the Lab tab runs the AI Strategy Lab (goal box, backend dropdown,
-  rounds and Hourly/Daily candles selectors, live progress with
+  rounds and Hourly/Daily candles selectors, a multi-coin
+  check checkbox, live progress with
   per-round accepted/rejected diagnostics, leaderboard with
   out-of-sample validation, Save top strategy and Copy results
   buttons; Ctrl+A/Ctrl+C copy any list);

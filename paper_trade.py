@@ -1978,18 +1978,22 @@ def backtest_command(portfolio, args):
 
 
 def parse_lab_args(args, coin_map):
-    """Parse `lab [COIN] [backend] [rounds] [hourly|daily] goal...`.
+    """Parse `lab [COIN] [backend] [rounds] [hourly|daily]
+    [multi|single] goal...`.
 
-    Returns (coin, backend, rounds, interval, goal).
-    Coin/backend/rounds/interval may appear in any order before the
-    goal; everything else is goal text. Interval defaults to
-    'hourly' (~30 days of candles); 'daily' uses ~2 years.
+    Returns (coin, backend, rounds, interval, multi, goal).
+    Coin/backend/rounds/interval/multi may appear in any order
+    before the goal; everything else is goal text. Interval
+    defaults to 'hourly' (~30 days of candles); 'daily' uses
+    ~2 years. Multi-coin validation defaults ON ('multi'); the
+    token 'single' turns it off.
     """
     import ai_strategy
     coin = default_coin(coin_map)
     backend = 'ollama'
     rounds = 3
     interval = 'hourly'
+    multi = True
     goal_words = []
     for arg in args:
         lowered = arg.lower()
@@ -1999,21 +2003,23 @@ def parse_lab_args(args, coin_map):
             backend = lowered
         elif not goal_words and lowered in ai_strategy.INTERVALS:
             interval = lowered
+        elif not goal_words and lowered in ('multi', 'single'):
+            multi = lowered == 'multi'
         elif not goal_words and lowered.isdigit() and 1 <= int(lowered) <= 5:
             rounds = int(lowered)
         else:
             goal_words.append(arg)
     goal = ' '.join(goal_words).strip() or (
         'Beat buy-and-hold with lower drawdown')
-    return coin, backend, rounds, interval, goal
+    return coin, backend, rounds, interval, multi, goal
 
 
 def lab_command(portfolio, args):
     """AI Strategy Lab: AI proposes rule strategies, we backtest them."""
     import ai_strategy
     coin_map = get_coins(portfolio)
-    coin, backend, rounds, interval, goal = parse_lab_args(args,
-                                                           coin_map)
+    coin, backend, rounds, interval, multi, goal = parse_lab_args(
+        args, coin_map)
     try:
         candles = fetch_candles(
             coin,
@@ -2021,7 +2027,8 @@ def lab_command(portfolio, args):
             coin_map=coin_map)
         result = ai_strategy.run_lab(
             goal, coin, candles, backend=backend, rounds=rounds,
-            progress=print, interval=interval)
+            progress=print, interval=interval,
+            validate_coins=multi, coin_map=coin_map)
     except (requests.exceptions.RequestException, KrakenError,
             ai_strategy.LabError) as e:
         print(f"Error: {e}")
@@ -2076,6 +2083,12 @@ def strategies_command(portfolio, args):
                          f"{record['out_of_sample_pct']:+.2f}%")
         if record.get('overfit'):
             stats.append("⚠ overfit?")
+        multi = record.get('multi_coin')
+        if multi:
+            stats.append(
+                f"multi-coin median "
+                f"{multi['median_return_pct']:+.1f}%, beat B&H "
+                f"{multi['beat_buy_hold']}/{multi['total']}")
         suffix = f"  ({', '.join(stats)})" if stats else ""
         print(f"  {i}. {record['name']}{suffix}")
         print(f"     {record.get('description', '')}")
@@ -2175,7 +2188,7 @@ def main():
               "value-history | backtest [COIN] [fast_hours] [slow_hours] | "
               "backtest rsi [COIN] | backtest sweep [COIN] | "
               "lab [COIN] [ollama|cloudflare|exaone|gemini] [rounds] "
-              "[hourly|daily] <goal...> | "
+              "[hourly|daily] [multi|single] <goal...> | "
               "strategies [delete <number>]]")
         print(f"Coins: {', '.join(get_coins(portfolio))}")
 
