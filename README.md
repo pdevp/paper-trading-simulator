@@ -177,7 +177,17 @@ language, the app validates every rule, backtests each strategy, feeds
 the results back, and the AI proposes an improved, more diverse round.
 Each round asks for six strategies; exact duplicates of strategies
 already tried (same rules, name ignored) are rejected and fed back
-instead of being backtested again. Every round ends with a
+instead of being backtested again. Some models (Llama via
+Cloudflare especially) return only one or two strategies when asked
+for six, so a short round **tops up**: up to two extra calls ask
+for the remainder, listing everything already proposed so the new
+ones differ, stopping early if a top-up brings nothing new. Total
+calls per round are capped at five (initial call, malformed-JSON
+retries, and top-ups combined). The trade-off is allowance: a
+5-round run can make up to 15 proposal calls instead of 5, so on
+Cloudflare it spends more of the daily neuron budget and takes a
+bit longer — in exchange for roughly triple the strategies tested
+per run. Every round ends with a
 diagnostics line — how many proposals the model actually returned,
 how many were accepted, and coarse rejection reasons (for example
 "Round 2: 2 accepted, 4 rejected (2 duplicate, 1 unknown indicator,
@@ -212,7 +222,11 @@ mood, which makes the held-out column much harder to fluke. The
 prompt, leaderboard, and strategy descriptions all speak in the
 chosen unit. For example (hourly): buy when RSI(14) below 35 AND
 price above SMA(168); sell when RSI(14) above 65 OR trailing
-stop 8%.
+stop 8%. The prompt warns the AI that crossover entries
+(`crosses_above`) fire once and suit slow trend strategies, while
+state entries (`sma 100 > sma 150`) re-buy immediately after a
+stop-loss exit while the state still holds — churn that turned a
+−4% crossover strategy into −39% in testing.
 
 **Overfitting guard:** strategies are developed on the first 70% of
 the candles (~504 hourly or daily candles either way). The top 5

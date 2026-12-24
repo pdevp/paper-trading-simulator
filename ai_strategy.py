@@ -774,7 +774,7 @@ A condition is one of:
   {volume_example}
 Indicators: rsi, sma, ema, price, volume_ratio (volume / its window average).
 Operators: "<", ">", "crosses_above", "crosses_below".
-Note: crosses_above/crosses_below fire ONLY on the single candle where the cross happens; use ">" / "<" for a state that is already true (e.g. sma 50 ">" sma 200 means "already above", so it can enter any time that holds).
+Note: crosses_above/crosses_below fire ONLY on the single candle where the cross happens and suit slow trend entries (one entry per signal). ">" / "<" state entries (e.g. sma 50 ">" sma 200, "already above") can enter any time the state holds, but they re-buy immediately after a stop-loss/trailing-stop exit while it still holds, causing churn (many trades and fees) — prefer crosses for slow trend; if you use a state entry, avoid tight stops or accept many trades.
 Windows are in {spec['unit']}, {MIN_WINDOW}-{spec['max_window']}. At most 4 entry and 4 exit conditions.
 Every strategy needs an exit rule or a stop/take-profit."""
 
@@ -841,6 +841,25 @@ def _round_prompt(goal, coin, dev_candles, history, proposals,
                  f"no comments, no trailing commas, double quotes "
                  f"only, no prose before or after.")
     return '\n'.join(lines)
+
+
+def _topup_prompt(goal, coin, dev_candles, history, remainder,
+                  interval='hourly'):
+    """Ask for the rest of a round's proposals when the model
+    returned fewer than asked (Llama often returns 1-2 of 6).
+    The history section lists every strategy already proposed this
+    run — names, rules, and results — so the top-up can be told
+    to differ from all of them."""
+    return (
+        f"Top-up request: your previous reply contained fewer "
+        f"strategies than asked. Propose exactly {remainder} NEW "
+        f"strategies, each different from every strategy already "
+        f"proposed this run (listed below with names and rules) — "
+        f"do not repeat or lightly rename any of them.\n\n"
+        + _round_prompt(goal, coin, dev_candles, history, remainder,
+                        interval)
+        + "\nEvery strategy in this reply must be different from "
+          "the ones listed above.")
 
 
 def _rejection_category(error):
@@ -1067,6 +1086,16 @@ def _run_multi_coin(entries, coins, interval, report, fetch_fn,
             report(f"  {entry['name']}: {line.strip()}")
 
 
+# Proposal top-up: models (Llama via Cloudflare especially) often
+# return 1-2 strategies when asked for 6, with none rejected — the
+# reply is just short. A round may make up to TOPUP_CALLS extra
+# calls asking for the remainder, and MAX_CALLS_PER_ROUND caps the
+# total chat calls in a round (initial + parse retries + top-ups)
+# so the two retry mechanisms can't multiply into a neuron bonfire.
+TOPUP_CALLS = 2
+MAX_CALLS_PER_ROUND = 5
+
+
 def run_lab(goal, coin, candles, backend='ollama', rounds=3,
             proposals_per_round=6, chat_fn=None, progress=None,
             interval='hourly', validate_coins=None, fetch_fn=None,
@@ -1079,7 +1108,11 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
     chat_fn(backend, messages) returns AI text (defaults to
     chat()). progress(line) receives human-readable updates,
     including a per-round accepted/rejected summary with coarse
-    rejection reasons. Returns a dict with the leaderboard (best
+    rejection reasons. A round that receives fewer proposals than
+    asked tops up with up to TOPUP_CALLS extra calls for the
+    remainder (total calls per round capped at
+    MAX_CALLS_PER_ROUND, parse retries included). Returns a dict
+    with the leaderboard (best
     first; the top 5 strategies that actually traded carry
     out-of-sample results + overfit flag), per-round records, and
     split info including the in-sample buy-and-hold return.
@@ -1132,112 +1165,179 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
         report(f"Round {round_no}/{rounds}: asking "
                f"{BACKEND_LABELS.get(str(backend).lower(), backend)} "
                f"for {proposals_per_round} strategies...")
-        messages = [
-            {'role': 'system',
-             'content': 'You are a quantitative trading strategy '
-                        'designer. You propose rule-based strategies '
-                        'as JSON only. The app backtests them; be '
-                        'diverse and learn from results.'},
-            {'role': 'user',
-             'content': _round_prompt(goal, coin, dev, history,
-                                      proposals_per_round, interval)},
-        ]
-        # A reply that won't parse (or parses to nothing) earns up to
-        # two corrective re-asks; models usually fix formatting when
-        # told exactly what broke. Backend errors still propagate.
-        raw_strategies, parse_error = None, None
-        for attempt in range(3):
-            text = chat_fn(backend, messages)
-            try:
-                parsed = parse_strategies(text)
-            except LabError as e:
-                parse_error = str(e)
-            else:
-                if parsed:
-                    raw_strategies = parsed
+        system_message = {
+            'role': 'system',
+            'content': 'You are a quantitative trading strategy '
+                       'designer. You propose rule-based strategies '
+                       'as JSON only. The app backtests them; be '
+                       'diverse and learn from results.'}
+        calls_used = 0  # every chat call this round, retries incl.
+
+        def fetch_batch(prompt, asked, allow_empty=False):
+            """One proposal batch: a call plus up to two corrective
+            re-asks if the reply won't parse (models usually fix
+            formatting when told exactly what broke), all within
+            the round's MAX_CALLS_PER_ROUND budget. Returns
+            (raw_strategies, parse_error); raw is None when nothing
+            parseable arrived, [] only for an empty top-up reply.
+            Backend errors still propagate."""
+            nonlocal calls_used
+            messages = [system_message,
+                        {'role': 'user', 'content': prompt}]
+            parse_error = None
+            for attempt in range(3):
+                if calls_used >= MAX_CALLS_PER_ROUND:
                     break
-                parse_error = "The AI returned an empty strategy list."
-            if attempt < 2:
-                report(f"  The reply didn't parse ({parse_error}) — "
-                       f"asking again (retry {attempt + 1} of 2)...")
-                messages = messages + [
-                    {'role': 'assistant',
-                     'content': str(text or '')[:4000]},
-                    {'role': 'user',
-                     'content': f"That reply could not be parsed: "
-                                f"{parse_error} Reply with ONLY a JSON "
-                                f"array of exactly "
-                                f"{proposals_per_round} strategy "
-                                f"objects. No markdown fences, no "
-                                f"comments, no trailing commas, double "
-                                f"quotes only, no prose before or "
-                                f"after."},
-                ]
+                calls_used += 1
+                text = chat_fn(backend, messages)
+                try:
+                    parsed = parse_strategies(text)
+                except LabError as e:
+                    parse_error = str(e)
+                else:
+                    if parsed or allow_empty:
+                        return parsed, None
+                    parse_error = ("The AI returned an empty "
+                                   "strategy list.")
+                if attempt < 2 and calls_used < MAX_CALLS_PER_ROUND:
+                    report(f"  The reply didn't parse "
+                           f"({parse_error}) — asking again "
+                           f"(retry {attempt + 1} of 2)...")
+                    messages = messages + [
+                        {'role': 'assistant',
+                         'content': str(text or '')[:4000]},
+                        {'role': 'user',
+                         'content': f"That reply could not be "
+                                    f"parsed: {parse_error} Reply "
+                                    f"with ONLY a JSON array of "
+                                    f"exactly {asked} strategy "
+                                    f"objects. No markdown fences, "
+                                    f"no comments, no trailing "
+                                    f"commas, double quotes only, "
+                                    f"no prose before or after."},
+                    ]
+            return None, parse_error
+
         round_entries = []
+        received = 0  # raw proposals across all calls this round
+
+        def process_batch(raw_strategies):
+            """Validate/backtest up to the round's remaining slots;
+            returns how many proposals were taken (accepted +
+            rejected). Dedupe spans rounds and top-ups alike."""
+            taken = 0
+            for raw in raw_strategies:
+                if len(round_entries) >= proposals_per_round:
+                    break
+                taken += 1
+                name = (str(raw.get('name') or 'Unnamed')[:60]
+                        if isinstance(raw, dict) else 'Unnamed')
+                try:
+                    strategy = validate_strategy(raw, interval)
+                    key = _strategy_key(strategy)
+                    if key in seen_keys:
+                        raise ValueError(
+                            'duplicate of a strategy already tried '
+                            '(same rules, name ignored) — propose '
+                            'something different')
+                    seen_keys.add(key)
+                except ValueError as e:
+                    entry = {'name': name, 'strategy': None,
+                             'error': str(e), 'round': round_no}
+                    report(f"  ✗ {name}: invalid — {e}")
+                else:
+                    result = backtest_strategy(dev, strategy,
+                                               interval=interval)
+                    entry = {'name': strategy['name'],
+                             'strategy': strategy,
+                             'interval': interval,
+                             'description': describe_strategy(
+                                 strategy, interval),
+                             'in_sample': result,
+                             'score': score_result(result),
+                             'round': round_no, 'error': None}
+                    report(f"  • {strategy['name']}: "
+                           f"{result['return_pct']:+.2f}% in-sample, "
+                           f"{result['max_drawdown_pct']:.1f}% max "
+                           f"drawdown, {result['trade_count']} "
+                           f"trades")
+                history.append(entry)
+                round_entries.append(entry)
+            return taken
+
+        raw_strategies, parse_error = fetch_batch(
+            _round_prompt(goal, coin, dev, history,
+                          proposals_per_round, interval),
+            proposals_per_round)
         if raw_strategies is None:
             # Record and move on: later rounds (and whatever is
             # already on the leaderboard) still count.
             entry = {'name': f'Round {round_no} reply',
                      'strategy': None,
-                     'error': f"AI reply did not parse after 3 "
-                              f"attempts: {parse_error}",
+                     'error': f"AI reply did not parse after "
+                              f"{calls_used} attempt(s): "
+                              f"{parse_error}",
                      'round': round_no}
             report(f"  ✗ Round {round_no}: reply never parsed — "
                    f"moving on.")
-            report('  ' + _round_summary_line(
+            summary = _round_summary_line(
                 round_no, 0, [entry['error']], 0,
-                proposals_per_round))
+                proposals_per_round)
+            report('  ' + summary)
             history.append(entry)
             round_records.append({'round': round_no,
                                   'entries': [entry],
+                                  'accepted': 0, 'rejected': 1,
+                                  'received': 0,
+                                  'asked': proposals_per_round,
+                                  'calls': calls_used, 'topups': 0,
+                                  'summary': summary,
                                   'error': entry['error']})
             continue
-        for raw in raw_strategies[:proposals_per_round]:
-            name = (str(raw.get('name') or 'Unnamed')[:60]
-                    if isinstance(raw, dict) else 'Unnamed')
-            try:
-                strategy = validate_strategy(raw, interval)
-                key = _strategy_key(strategy)
-                if key in seen_keys:
-                    raise ValueError(
-                        'duplicate of a strategy already tried '
-                        '(same rules, name ignored) — propose '
-                        'something different')
-                seen_keys.add(key)
-            except ValueError as e:
-                entry = {'name': name, 'strategy': None, 'error': str(e),
-                         'round': round_no}
-                report(f"  ✗ {name}: invalid — {e}")
-            else:
-                result = backtest_strategy(dev, strategy,
-                                           interval=interval)
-                entry = {'name': strategy['name'], 'strategy': strategy,
-                         'interval': interval,
-                         'description': describe_strategy(strategy,
-                                                          interval),
-                         'in_sample': result,
-                         'score': score_result(result),
-                         'round': round_no, 'error': None}
-                report(f"  • {strategy['name']}: "
-                       f"{result['return_pct']:+.2f}% in-sample, "
-                       f"{result['max_drawdown_pct']:.1f}% max drawdown, "
-                       f"{result['trade_count']} trades")
-            history.append(entry)
-            round_entries.append(entry)
+        received += len(raw_strategies)
+        process_batch(raw_strategies)
+        # Top-up: a short reply (accepted + rejected below the
+        # ask) earns up to TOPUP_CALLS extra calls for the
+        # remainder. Stop when the round is full, a top-up brings
+        # no new parseable proposals, or the call budget runs out.
+        topups = 0
+        while (len(round_entries) < proposals_per_round
+               and topups < TOPUP_CALLS
+               and calls_used < MAX_CALLS_PER_ROUND):
+            remainder = proposals_per_round - len(round_entries)
+            topups += 1
+            report(f"  Round {round_no}: model returned "
+                   f"{len(round_entries)} of {proposals_per_round}; "
+                   f"topping up (call {calls_used + 1})...")
+            raw_topup, topup_error = fetch_batch(
+                _topup_prompt(goal, coin, dev, history, remainder,
+                              interval),
+                remainder, allow_empty=True)
+            if not raw_topup:
+                # Empty list or never parsed: nothing new arrived,
+                # so further top-ups would just burn allowance.
+                report(f"  Top-up brought no new proposals"
+                       + (f" ({topup_error})" if topup_error
+                          else '')
+                       + " — moving on.")
+                break
+            received += len(raw_topup)
+            process_batch(raw_topup)
         accepted = sum(1 for e in round_entries if not e.get('error'))
         rejected_errors = [e['error'] for e in round_entries
                            if e.get('error')]
         summary = _round_summary_line(round_no, accepted,
-                                      rejected_errors,
-                                      len(raw_strategies),
+                                      rejected_errors, received,
                                       proposals_per_round)
         report('  ' + summary)
         round_records.append({'round': round_no,
                               'entries': round_entries,
                               'accepted': accepted,
                               'rejected': len(rejected_errors),
-                              'received': len(raw_strategies),
+                              'received': received,
                               'asked': proposals_per_round,
+                              'calls': calls_used,
+                              'topups': topups,
                               'summary': summary})
 
     leaderboard = sorted((e for e in history if not e.get('error')),

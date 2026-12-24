@@ -1097,6 +1097,9 @@ class TestRunLab(unittest.TestCase):
                            'value': 60}],
                  'stop_loss_pct': 10},
             ]),
+            # Round 2 returned 1 of 2 asked, so the lab tops up;
+            # an empty top-up reply stops it with nothing new.
+            '[]',
         ]
         prompts = []
 
@@ -1275,7 +1278,9 @@ class TestLabScoring(unittest.TestCase):
         first = self._traded('Original', 50)
         renamed = dict(first, name='Same rules, new name')
         other = self._traded('Different', 60)
-        replies = [json.dumps([first]),
+        # Round 1 returns 1 of 2 asked: the empty reply answers
+        # its top-up call, then round 2 gets the renamed duplicate.
+        replies = [json.dumps([first]), '[]',
                    json.dumps([renamed, other])]
         prompts = []
 
@@ -1501,9 +1506,10 @@ class TestLabDailyMode(unittest.TestCase):
             self._strategy('Too wide', window=250),  # daily cap
         ]
         progress = []
+        replies = [json.dumps(proposals), '[]']  # top-up: nothing new
         result = ai.run_lab(
             'goal', 'BTC', candles, rounds=1, proposals_per_round=6,
-            chat_fn=lambda b, m: json.dumps(proposals),
+            chat_fn=lambda b, m: replies.pop(0),
             progress=progress.append, interval='daily')
         summary = [line for line in progress
                    if 'accepted' in line]
@@ -1670,9 +1676,14 @@ class TestLabMultiCoin(unittest.TestCase):
         self.assertTrue(any(line.strip().startswith('ETH +')
                             and 'B&H' in line for line in lines))
         self.assertTrue(any('XRP skipped' in line for line in lines))
-        # Prompt teaches state vs cross.
+        # Prompt teaches state vs cross, with the churn warning:
+        # state entries re-buy after stops while the state holds.
         self.assertIn('fire ONLY on the single candle', prompts[0])
         self.assertIn('already above', prompts[0])
+        self.assertIn('re-buy immediately after a stop-loss',
+                      prompts[0])
+        self.assertIn('causing churn', prompts[0])
+        self.assertIn('prefer crosses for slow trend', prompts[0])
         # Saved record carries the summary.
         portfolio = fresh_portfolio()
         entry['coin'] = 'BTC'
@@ -1716,3 +1727,145 @@ class TestLabMultiCoin(unittest.TestCase):
         self.assertTrue(multi)
         # 'single' inside goal text stays goal text.
         self.assertEqual(goal, 'check single coin')
+
+
+class TestLabTopup(unittest.TestCase):
+    """Proposal top-up calls: Llama returns 1-2 of 6 asked, so a
+    short round asks again for the remainder (max 2 top-ups, total
+    calls per round capped at 5 including parse retries)."""
+
+    def _strategy(self, name, position):
+        return {'name': name, 'entry': [
+                    {'indicator': 'sma', 'window': 2, 'op': '>',
+                     'compare_indicator': 'sma', 'compare_window': 3}],
+                'exit': [{'indicator': 'sma', 'window': 2, 'op': '<',
+                          'compare_indicator': 'sma',
+                          'compare_window': 3}],
+                'stop_loss_pct': 50, 'position_pct': position}
+
+    def _candles(self):
+        return make_candles([100 + i * 0.5 for i in range(200)])
+
+    def _run(self, replies, proposals=6):
+        prompts = []
+
+        def fake_chat(backend, messages):
+            prompts.append(messages[-1]['content'])
+            return replies[len(prompts) - 1]
+
+        progress = []
+        result = ai.run_lab('goal', 'BTC', self._candles(), rounds=1,
+                            proposals_per_round=proposals,
+                            chat_fn=fake_chat,
+                            progress=progress.append)
+        return result, prompts, progress
+
+    def test_two_two_two_tops_up_to_six(self):
+        batches = [[self._strategy('Alpha', 40),
+                    self._strategy('Beta', 45)],
+                   [self._strategy('Gamma', 50),
+                    self._strategy('Delta', 55)],
+                   [self._strategy('Epsilon', 60),
+                    self._strategy('Zeta', 65)]]
+        result, prompts, progress = self._run(
+            [json.dumps(b) for b in batches])
+        # Three calls stack 2+2+2 into a full round of 6.
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(len(result['leaderboard']), 6)
+        record = result['rounds'][0]
+        self.assertEqual((record['accepted'], record['rejected'],
+                          record['received'], record['asked'],
+                          record['calls'], record['topups']),
+                         (6, 0, 6, 6, 3, 2))
+        self.assertIn('Round 1: 6 accepted, 0 rejected',
+                      record['summary'])
+        self.assertTrue(any('model returned 2 of 6; topping up '
+                            '(call 2)' in line for line in progress))
+        self.assertTrue(any('model returned 4 of 6; topping up '
+                            '(call 3)' in line for line in progress))
+        # Top-up prompts ask for the remainder and list what was
+        # already proposed (names and rules), demanding different.
+        self.assertIn('exactly 4 NEW strategies', prompts[1])
+        self.assertIn('different from every strategy already '
+                      'proposed', prompts[1])
+        self.assertIn('Alpha', prompts[1])
+        self.assertIn('"position_pct": 40', prompts[1])
+        self.assertIn('exactly 2 NEW strategies', prompts[2])
+        self.assertIn('Gamma', prompts[2])
+
+    def test_stops_when_topup_brings_nothing_new(self):
+        replies = [json.dumps([self._strategy('Alpha', 40),
+                               self._strategy('Beta', 45)]),
+                   '[]']
+        result, prompts, progress = self._run(replies)
+        # One top-up, empty reply, no second top-up call.
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(len(result['leaderboard']), 2)
+        record = result['rounds'][0]
+        self.assertEqual((record['calls'], record['topups']),
+                         (2, 1))
+        self.assertIn('model returned 2 of 6 asked',
+                      record['summary'])
+        self.assertTrue(any('no new proposals' in line
+                            for line in progress))
+
+    def test_unparseable_topup_retries_then_stops(self):
+        replies = [json.dumps([self._strategy('Alpha', 40),
+                               self._strategy('Beta', 45)]),
+                   'no json', 'still no json', 'nope']
+        result, prompts, progress = self._run(replies)
+        # Top-up earns its parse retries (3 attempts), then the
+        # round keeps its 2 strategies instead of topping up again.
+        self.assertEqual(len(prompts), 4)
+        self.assertEqual(len(result['leaderboard']), 2)
+        self.assertEqual(result['rounds'][0]['calls'], 4)
+        self.assertEqual(result['rounds'][0]['topups'], 1)
+
+    def test_call_cap_shared_by_retries_and_topups(self):
+        # Initial reply needs 2 parse retries, then returns 2 of 6;
+        # the top-up's garbage retries would exceed the cap of 5
+        # total calls, so the round stops at exactly 5.
+        replies = ['garbage', 'garbage',
+                   json.dumps([self._strategy('Alpha', 40),
+                               self._strategy('Beta', 45)]),
+                   'garbage', 'garbage', 'garbage', 'garbage']
+        result, prompts, progress = self._run(replies)
+        self.assertEqual(len(prompts), ai.MAX_CALLS_PER_ROUND)
+        self.assertEqual(result['rounds'][0]['calls'],
+                         ai.MAX_CALLS_PER_ROUND)
+        self.assertEqual(len(result['leaderboard']), 2)
+
+    def test_dedupe_and_summary_aggregate_across_topups(self):
+        alpha = self._strategy('Alpha', 40)
+        replies = [
+            json.dumps([alpha, self._strategy('Beta', 45)]),
+            # Clone of Alpha under a new name: duplicate, rejected.
+            json.dumps([dict(alpha, name='Alpha clone'),
+                        self._strategy('Gamma', 50)]),
+            json.dumps([self._strategy('Delta', 55),
+                        self._strategy('Epsilon', 60)]),
+        ]
+        result, prompts, progress = self._run(replies)
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual({e['name'] for e in result['leaderboard']},
+                         {'Alpha', 'Beta', 'Gamma', 'Delta',
+                          'Epsilon'})
+        self.assertEqual(len(result['invalid']), 1)
+        self.assertIn('duplicate', result['invalid'][0]['error'])
+        # Summary aggregates all three calls.
+        record = result['rounds'][0]
+        self.assertEqual((record['accepted'], record['rejected'],
+                          record['received']), (5, 1, 6))
+        self.assertIn('Round 1: 5 accepted, 1 rejected '
+                      '(1 duplicate)', record['summary'])
+
+    def test_prompt_churn_warning_both_intervals(self):
+        for interval in ('hourly', 'daily'):
+            schema = ai._rule_schema(interval)
+            self.assertIn('fire ONLY on the single candle', schema)
+            self.assertIn('suit slow trend entries', schema)
+            self.assertIn('re-buy immediately after a stop-loss',
+                          schema)
+            self.assertIn('causing churn', schema)
+            self.assertIn('prefer crosses for slow trend', schema)
+            self.assertIn('avoid tight stops', schema)
