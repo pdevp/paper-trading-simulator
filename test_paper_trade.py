@@ -1015,6 +1015,56 @@ class TestParseStrategies(unittest.TestCase):
             ai.parse_strategies('I cannot help with that.')
         with self.assertRaises(ai.LabError):
             ai.parse_strategies('')
+        with self.assertRaises(ai.LabError):
+            ai.parse_strategies(None)
+
+    def test_trailing_commas(self):
+        text = ('[{"name": "A", "entry": [{"indicator": "rsi", '
+                '"window": 14, "op": "<", "value": 35,},], '
+                '"exit": [], "stop_loss_pct": 8,},]')
+        parsed = ai.parse_strategies(text)
+        self.assertEqual(parsed[0]['name'], 'A')
+        self.assertEqual(parsed[0]['entry'][0]['value'], 35)
+
+    def test_smart_quotes(self):
+        text = ('[{“name”: “Curly”, “entry”: [{“indicator”: “rsi”, '
+                '“window”: 14, “op”: “<”, “value”: 35}], '
+                '“exit”: [], “stop_loss_pct”: 8}]')
+        parsed = ai.parse_strategies(text)
+        self.assertEqual(parsed[0]['name'], 'Curly')
+
+    def test_single_quotes_and_python_literals(self):
+        text = ("[{'name': 'Py style', 'entry': [{'indicator': 'rsi', "
+                "'window': 14, 'op': '<', 'value': 35}], 'exit': [], "
+                "'stop_loss_pct': 8, 'take_profit_pct': None, "
+                "'trailing_stop_pct': None}]")
+        parsed = ai.parse_strategies(text)
+        self.assertEqual(parsed[0]['name'], 'Py style')
+        self.assertIsNone(parsed[0]['take_profit_pct'])
+
+    def test_comments_stripped_but_strings_kept(self):
+        text = ('[// my best idea\n'
+                '{"name": "A // not a comment", /* entry below */ '
+                '"entry": [{"indicator": "rsi", "window": 14, '
+                '"op": "<", "value": 35}], "exit": [], '
+                '"stop_loss_pct": 8}]')
+        parsed = ai.parse_strategies(text)
+        self.assertEqual(parsed[0]['name'], 'A // not a comment')
+
+    def test_salvages_intact_objects_around_broken_one(self):
+        # Middle object is broken mid-way (missing comma); the two
+        # intact strategies must survive, and the broken one's nested
+        # condition must not be mistaken for a strategy.
+        good = ('{"name": "%s", "entry": [{"indicator": "rsi", '
+                '"window": 14, "op": "<", "value": 35}], "exit": [], '
+                '"stop_loss_pct": 8}')
+        broken = ('{"name": "Broken" "entry": [{"indicator": "rsi", '
+                  '"window": 14, "op": "<", "value": 35}], '
+                  '"exit": [], "stop_loss_pct": 8}')
+        text = f'[{good % "First"}, {broken}, {good % "Third"}]'
+        parsed = ai.parse_strategies(text)
+        self.assertEqual([p['name'] for p in parsed],
+                         ['First', 'Third'])
 
 
 class TestRunLab(unittest.TestCase):
@@ -1071,6 +1121,62 @@ class TestRunLab(unittest.TestCase):
         self.assertTrue(any('Round 1/2' in line for line in progress))
         lines = ai.format_lab_result(result)
         self.assertTrue(any('out-of-sample' in line for line in lines))
+
+    def _candles(self):
+        return make_candles([100 + i * 0.5 for i in range(200)])
+
+    def test_unparseable_reply_retries_then_succeeds(self):
+        valid = json.dumps([{
+            'name': 'Second try', 'entry': [
+                {'indicator': 'rsi', 'window': 14, 'op': '<',
+                 'value': 40}],
+            'exit': [{'indicator': 'rsi', 'window': 14, 'op': '>',
+                      'value': 60}],
+            'stop_loss_pct': 10}])
+        replies = ['[{"name": "Broken" "entry": [', '', valid]
+        prompts = []
+
+        def fake_chat(backend, messages):
+            prompts.append(messages[-1]['content'])
+            return replies[len(prompts) - 1]
+
+        progress = []
+        result = ai.run_lab('test goal', 'BTC', self._candles(),
+                            rounds=1, proposals_per_round=1,
+                            chat_fn=fake_chat,
+                            progress=progress.append)
+        self.assertEqual(len(prompts), 3)  # garbage, empty, valid
+        self.assertIn('could not be parsed', prompts[1])
+        self.assertIn('ONLY a JSON array', prompts[1])
+        self.assertTrue(any('asking again' in line
+                            for line in progress))
+        self.assertEqual([e['name'] for e in result['leaderboard']],
+                         ['Second try'])
+
+    def test_all_garbage_finishes_gracefully(self):
+        calls = []
+
+        def fake_chat(backend, messages):
+            calls.append(1)
+            return 'Sorry, no JSON today.'
+
+        progress = []
+        result = ai.run_lab('test goal', 'BTC', self._candles(),
+                            rounds=2, proposals_per_round=2,
+                            chat_fn=fake_chat,
+                            progress=progress.append)
+        # Both rounds attempted with 2 retries each, no exception.
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(result['leaderboard'], [])
+        self.assertEqual(len(result['rounds']), 2)
+        self.assertTrue(all(r.get('error')
+                            for r in result['rounds']))
+        self.assertEqual(len(result['invalid']), 2)
+        self.assertTrue(any('asking again' in line
+                            for line in progress))
+        lines = ai.format_lab_result(result)
+        self.assertTrue(any('No valid strategies' in line
+                            for line in lines))
 
 
 class TestBackends(unittest.TestCase):

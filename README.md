@@ -174,7 +174,11 @@ trades — it proposes strategies as **structured rules** in a small JSON
 language, the app validates every rule, backtests each strategy, feeds
 the results back, and the AI proposes an improved, more diverse round.
 After the rounds you get a leaderboard ranked by return minus half the
-max drawdown, fees included.
+max drawdown, fees included. If a model reply comes back as malformed
+JSON (trailing commas, comments, smart quotes, and the like), the lab
+repairs what it can, salvages intact strategies from a broken reply,
+and re-asks with a corrective prompt before giving up on a round — one
+bad reply no longer ends the run.
 
 A strategy is entry conditions (ALL must be true to buy), exit
 conditions (ANY true sells), optional stop-loss / take-profit /

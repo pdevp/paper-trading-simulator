@@ -13,6 +13,7 @@ Cloudflare Workers AI via James's translator Worker, EXAONE, Gemini).
 API keys come only from environment variables, never from code.
 """
 
+import ast
 import json
 import math
 import os
@@ -465,44 +466,200 @@ def score_result(result):
 
 # ---------- parsing AI replies ----------
 
+_SMART_QUOTES = {'“': '"', '”': '"', '„': '"',
+                 '‘': "'", '’': "'"}
+
+
+def _fix_smart_quotes(text):
+    for smart, plain in _SMART_QUOTES.items():
+        text = text.replace(smart, plain)
+    return text
+
+
+def _strip_comments(text):
+    """Remove // and /* */ comments, leaving string contents alone."""
+    out = []
+    i, quote = 0, None
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if ch == '\\' and i + 1 < len(text):
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+        elif ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+        elif text.startswith('//', i):
+            newline = text.find('\n', i)
+            i = len(text) if newline == -1 else newline
+        elif text.startswith('/*', i):
+            close = text.find('*/', i + 2)
+            i = len(text) if close == -1 else close + 2
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
+def _replace_outside_strings(text, replacements):
+    """Apply word replacements only outside double-quoted strings, so
+    a strategy named 'None Shall Pass' survives literal repair."""
+    parts = re.split(r'("(?:\\.|[^"\\])*")', text)
+    for i, part in enumerate(parts):
+        if part.startswith('"'):
+            continue
+        for word, replacement in replacements:
+            part = re.sub(rf'\b{word}\b', replacement, part)
+        parts[i] = part
+    return ''.join(parts)
+
+
+def _repair_json(text):
+    """Best-effort cleanup of the malformations models actually emit:
+    smart quotes, comments, Python literals, trailing commas."""
+    text = _strip_comments(_fix_smart_quotes(text))
+    text = _replace_outside_strings(
+        text, [('True', 'true'), ('False', 'false'), ('None', 'null')])
+    previous = None
+    while previous != text:  # nested trailing commas: [1, [2,],]
+        previous = text
+        text = re.sub(r',(\s*[}\]])', r'\1', text)
+    return text
+
+
+def _jsonable(value):
+    """Convert an ast.literal_eval result to plain JSON-able data."""
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return value
+
+
+def _loads_lenient(candidate):
+    """Parse candidate as JSON, repairing common model mistakes.
+
+    Order: strict JSON, repaired JSON, then ast.literal_eval (which
+    accepts single-quoted strings and Python literals). Raises
+    ValueError with the strict-JSON error if everything fails.
+    """
+    try:
+        return json.loads(candidate)
+    except ValueError as e:
+        strict_error = str(e)
+    try:
+        return json.loads(_repair_json(candidate))
+    except ValueError:
+        pass
+    pythonish = _replace_outside_strings(
+        _strip_comments(_fix_smart_quotes(candidate)),
+        [('true', 'True'), ('false', 'False'), ('null', 'None')])
+    try:
+        return _jsonable(ast.literal_eval(pythonish))
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        raise ValueError(strict_error) from None
+
+
+def _balanced_object(text, start):
+    """End index (exclusive) of the {...} starting at start, or None
+    if it never closes. String contents don't affect brace depth."""
+    depth, quote, i = 0, None, start
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == '\\':
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _salvage_objects(text):
+    """Last resort: pull out every balanced {...} that parses as a
+    strategy-like dict (has 'entry', so nested condition objects from
+    a broken strategy aren't mistaken for strategies). Partial
+    success beats total failure."""
+    starts = [i for i in (text.find('['), text.find('{')) if i != -1]
+    i = min(starts) if starts else len(text)
+    salvaged = []
+    while i < len(text):
+        if text[i] != '{':
+            i += 1
+            continue
+        end = _balanced_object(text, i)
+        if end is not None:
+            try:
+                obj = _loads_lenient(text[i:end])
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict) and 'entry' in obj:
+                salvaged.append(obj)
+                i = end
+                continue
+        i += 1  # broken or truncated: dig inside for intact objects
+    return salvaged
+
+
 def parse_strategies(text):
     """Extract a JSON array of strategies from an AI reply.
 
-    Tolerant of code fences and prose around the array. Returns a list
-    of raw objects (validation happens separately). Raises LabError
-    when no JSON array can be found.
+    Tolerant of code fences, prose around the array, trailing commas,
+    smart quotes, comments, single-quoted strings, and Python
+    literals; if the array as a whole still won't parse, individual
+    strategy objects are salvaged from it. Returns a list of raw
+    objects (validation happens separately). Raises LabError when
+    nothing parseable can be found.
     """
     if not text or not str(text).strip():
         raise LabError("The AI returned an empty reply.")
-    cleaned = re.sub(r'```(?:json)?', '', str(text))
-    start = cleaned.find('[')
-    end = cleaned.rfind(']')
-    if start == -1 or end <= start:
-        raise LabError("The AI reply contained no JSON array of "
-                       "strategies. Try again, or a stronger model.")
+    cleaned = re.sub(r'```(?:json)?', '', str(text), flags=re.IGNORECASE)
+    start, end = cleaned.find('['), cleaned.rfind(']')
+    candidate = (cleaned[start:end + 1] if start != -1 and end > start
+                 else cleaned)
+    parse_error = None
     try:
-        parsed = json.loads(cleaned[start:end + 1])
+        parsed = _loads_lenient(candidate)
     except ValueError as e:
-        raise LabError(f"The AI reply's JSON did not parse: {e}") from None
-    if not isinstance(parsed, list):
-        raise LabError("The AI reply was JSON but not an array of "
-                       "strategies.")
-    return parsed
+        parse_error = e
+    else:
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict):
+            return [parsed]
+    salvaged = _salvage_objects(cleaned)
+    if salvaged:
+        return salvaged
+    if parse_error is not None and start != -1:
+        raise LabError(f"The AI reply's JSON did not parse: "
+                       f"{parse_error}") from None
+    raise LabError("The AI reply contained no JSON array of "
+                   "strategies. Try again, or a stronger model.")
 
 
 # ---------- the lab loop ----------
 
 RULE_SCHEMA = """\
-Each strategy is a JSON object:
-{
-  "name": "short name",
-  "entry": [condition, ...],          // ALL must be true to buy
-  "exit": [condition, ...],           // ANY true sells (may be [])
-  "stop_loss_pct": number or null,    // e.g. 8 means sell if -8%
-  "take_profit_pct": number or null,
-  "trailing_stop_pct": number or null,
-  "position_pct": 10-100              // % of cash per entry
-}
+Each strategy is a JSON object with these fields:
+"name" (short string), "entry" (list of conditions, ALL must be true
+to buy), "exit" (list of conditions, ANY true sells; may be []),
+"stop_loss_pct", "take_profit_pct", "trailing_stop_pct" (numbers
+like 8 for 8%, or null), "position_pct" (10-100, % of cash per entry).
+Example: {"name": "Dip buyer", "entry": [{"indicator": "rsi", "window": 14, "op": "<", "value": 35}], "exit": [{"indicator": "rsi", "window": 14, "op": ">", "value": 65}], "stop_loss_pct": 8, "take_profit_pct": null, "trailing_stop_pct": null, "position_pct": 75}
 A condition is one of:
   {"indicator": "rsi", "window": 14, "op": "<", "value": 35}
   {"indicator": "price", "op": ">", "compare_indicator": "sma", "compare_window": 168}
@@ -560,8 +717,10 @@ def _round_prompt(goal, coin, dev_candles, history, proposals):
         lines.append("Propose diverse first strategies: mix trend "
                      "following, mean reversion, and volume-confirmed "
                      "entries.")
-    lines.append(f"Reply with ONLY a JSON array of exactly {proposals} "
-                 f"strategy objects, no prose, no code fences.")
+    lines.append(f"Reply with ONLY the JSON array of exactly "
+                 f"{proposals} strategy objects. No markdown fences, "
+                 f"no comments, no trailing commas, double quotes "
+                 f"only, no prose before or after.")
     return '\n'.join(lines)
 
 
@@ -611,9 +770,53 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
              'content': _round_prompt(goal, coin, dev, history,
                                       proposals_per_round)},
         ]
-        text = chat_fn(backend, messages)
-        raw_strategies = parse_strategies(text)
+        # A reply that won't parse (or parses to nothing) earns up to
+        # two corrective re-asks; models usually fix formatting when
+        # told exactly what broke. Backend errors still propagate.
+        raw_strategies, parse_error = None, None
+        for attempt in range(3):
+            text = chat_fn(backend, messages)
+            try:
+                parsed = parse_strategies(text)
+            except LabError as e:
+                parse_error = str(e)
+            else:
+                if parsed:
+                    raw_strategies = parsed
+                    break
+                parse_error = "The AI returned an empty strategy list."
+            if attempt < 2:
+                report(f"  The reply didn't parse ({parse_error}) — "
+                       f"asking again (retry {attempt + 1} of 2)...")
+                messages = messages + [
+                    {'role': 'assistant',
+                     'content': str(text or '')[:4000]},
+                    {'role': 'user',
+                     'content': f"That reply could not be parsed: "
+                                f"{parse_error} Reply with ONLY a JSON "
+                                f"array of exactly "
+                                f"{proposals_per_round} strategy "
+                                f"objects. No markdown fences, no "
+                                f"comments, no trailing commas, double "
+                                f"quotes only, no prose before or "
+                                f"after."},
+                ]
         round_entries = []
+        if raw_strategies is None:
+            # Record and move on: later rounds (and whatever is
+            # already on the leaderboard) still count.
+            entry = {'name': f'Round {round_no} reply',
+                     'strategy': None,
+                     'error': f"AI reply did not parse after 3 "
+                              f"attempts: {parse_error}",
+                     'round': round_no}
+            report(f"  ✗ Round {round_no}: reply never parsed — "
+                   f"moving on.")
+            history.append(entry)
+            round_records.append({'round': round_no,
+                                  'entries': [entry],
+                                  'error': entry['error']})
+            continue
         for raw in raw_strategies[:proposals_per_round]:
             name = (str(raw.get('name') or 'Unnamed')[:60]
                     if isinstance(raw, dict) else 'Unnamed')
@@ -641,8 +844,18 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
     leaderboard = sorted((e for e in history if not e.get('error')),
                          key=lambda e: e['score'], reverse=True)
     if not leaderboard:
-        raise LabError("The AI produced no valid strategies. Try again "
-                       "or switch backend/model.")
+        # Finish gracefully with the recorded errors rather than
+        # throwing away the whole run.
+        report("No valid strategies this run — see the errors above. "
+               "Try again or switch backend/model.")
+        return {
+            'goal': goal, 'coin': coin, 'backend': backend,
+            'leaderboard': [],
+            'rounds': round_records,
+            'invalid': [e for e in history if e.get('error')],
+            'split': {'dev_candles': len(dev),
+                      'held_out_candles': len(held_out)},
+        }
     report("Validating the top 3 on held-out data...")
     for entry in leaderboard[:3]:
         # Dev candles seed the indicators only; trades/equity count
@@ -677,6 +890,10 @@ def format_lab_result(result):
              f"candles, validated on {result['split']['held_out_candles']} "
              f"held-out candles. Ranked by return minus half the max "
              f"drawdown; fees included."]
+    if not result['leaderboard']:
+        lines.append("No valid strategies were produced — the AI's "
+                     "replies never parsed or never validated. Try "
+                     "again, or switch backend/model.")
     for rank, entry in enumerate(result['leaderboard'], 1):
         r = entry['in_sample']
         line = (f"{rank:2}. {entry['name']}  "

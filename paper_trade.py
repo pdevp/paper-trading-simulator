@@ -2018,6 +2018,8 @@ def lab_command(portfolio, args):
     print()
     for line in ai_strategy.format_lab_result(result):
         print(line)
+    if not result['leaderboard']:
+        return
     top = result['leaderboard'][0]
     top['coin'] = coin
     answer = input(f"\nSave top strategy '{top['name']}' to your "
