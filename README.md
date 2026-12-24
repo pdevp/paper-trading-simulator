@@ -64,7 +64,8 @@ cd paper-trading-simulator
 | `python paper_trade.py backtest BTC 24 168` | SMA-crossover backtest on ~30 days of hourly candles vs buy & hold |
 | `python paper_trade.py backtest rsi BTC` | RSI backtest (buy RSI < 30, sell RSI > 70) vs buy & hold |
 | `python paper_trade.py backtest sweep BTC` | Rank fast/slow SMA combinations by backtest return |
-| `python paper_trade.py lab BTC ollama 3 "beat buy-and-hold, low drawdown"` | AI Strategy Lab: AI proposes rule strategies, app backtests them |
+| `python paper_trade.py lab BTC ollama 3 "beat buy-and-hold, low drawdown"` | AI Strategy Lab on hourly candles (~30 days): AI proposes rule strategies, app backtests them |
+| `python paper_trade.py lab BTC cloudflare 5 daily "lose less in downtrends"` | Same, on daily candles (~2 years, several market regimes) |
 | `python paper_trade.py strategies` | List saved Strategy Lab strategies (`strategies delete <n>` removes one) |
 | `python paper_trade.py value-history` | Summary of recorded portfolio-value snapshots |
 | `python paper_trade.py export` | Write `history.csv`, `report.csv`, and `portfolio.xlsx` (`export history` / `export report` / `export xlsx` for one) |
@@ -168,14 +169,21 @@ asks for confirmation unless you pass `--yes`.
 
 ### AI Strategy Lab
 
-`lab [COIN] [backend] [rounds] <goal...>` asks an AI model to develop
+`lab [COIN] [backend] [rounds] [hourly|daily] <goal...>` asks an AI
+model to develop
 trading strategies for your goal. The AI never writes code and never
 trades — it proposes strategies as **structured rules** in a small JSON
 language, the app validates every rule, backtests each strategy, feeds
 the results back, and the AI proposes an improved, more diverse round.
 Each round asks for six strategies; exact duplicates of strategies
 already tried (same rules, name ignored) are rejected and fed back
-instead of being backtested again. After the rounds you get a
+instead of being backtested again. Every round ends with a
+diagnostics line — how many proposals the model actually returned,
+how many were accepted, and coarse rejection reasons (for example
+"Round 2: 2 accepted, 4 rejected (2 duplicate, 1 unknown indicator,
+1 window out of range) — model returned 6 of 6 asked."), so a low
+yield is explainable at a glance; the full reasons are still fed
+back to the AI for the next round. After the rounds you get a
 leaderboard ranked by return minus half the max drawdown, fees
 included, with the in-sample buy-and-hold return in the header for
 context. Strategies that never traded rank below everything that did
@@ -184,7 +192,11 @@ labeled "(never traded)". If a model reply comes back as malformed
 JSON (trailing commas, comments, smart quotes, and the like), the lab
 repairs what it can, salvages intact strategies from a broken reply,
 and re-asks with a corrective prompt before giving up on a round — one
-bad reply no longer ends the run.
+bad reply no longer ends the run. In the GUI Lab tab, **Copy
+results** copies the whole progress/leaderboard text to the
+clipboard; in any list, click it then Ctrl+A selects all lines and
+Ctrl+C copies the selection (or every line when nothing is
+selected).
 
 A strategy is entry conditions (ALL must be true to buy), exit
 conditions (ANY true sells), optional stop-loss / take-profit /
@@ -192,12 +204,19 @@ trailing-stop percents, and a position size (10–100% of cash).
 Conditions use indicators — `rsi`, `sma`, `ema`, `price`,
 `volume_ratio` (volume vs its own average) — with `<`, `>`,
 `crosses_above`, `crosses_below`, against a number or another
-indicator, windows in hours (2–336). For example: buy when RSI(14)
-below 35 AND price above SMA(168); sell when RSI(14) above 65 OR
-trailing stop 8%.
+indicator, windows counted in candles. In hourly mode (the
+default) windows are hours (2–336) over ~30 days of candles; in
+daily mode windows are days (2–200, so SMA200 works) over ~2 years
+of daily candles — several market regimes instead of one month's
+mood, which makes the held-out column much harder to fluke. The
+prompt, leaderboard, and strategy descriptions all speak in the
+chosen unit. For example (hourly): buy when RSI(14) below 35 AND
+price above SMA(168); sell when RSI(14) above 65 OR trailing
+stop 8%.
 
 **Overfitting guard:** strategies are developed on the first 70% of
-~30 days of hourly candles. The top 5 strategies that actually
+the candles (~504 hourly or daily candles either way). The top 5
+strategies that actually
 traded are then validated on the held-out last 30% — data the AI
 never saw (the development candles seed the indicators for that
 validation, so a long-window strategy like price-vs-SMA(336) can
@@ -232,13 +251,16 @@ Examples:
 ```powershell
 python paper_trade.py lab BTC ollama 3 "beat buy-and-hold with lower drawdown"
 python paper_trade.py lab ETH cloudflare 2 "mean reversion, few trades"
+python paper_trade.py lab BTC cloudflare 5 daily "lose less than buy-and-hold in downtrends"
 python paper_trade.py strategies
 ```
 
 The CLI offers to save the winning strategy; saved strategies live in
-`portfolio.json` (already git-ignored) and are listed by `strategies`.
-The GUI's **Lab** tab does the same with a goal box, backend dropdown,
-and rounds selector, streaming progress while it runs.
+`portfolio.json` (already git-ignored) and are listed by `strategies`
+with their interval (strategies saved before daily mode existed show
+as hourly). The GUI's **Lab** tab does the same with a goal box,
+backend dropdown, rounds selector, and an Hourly/Daily candles
+selector, streaming progress while it runs.
 
 ## GUI
 
@@ -275,8 +297,10 @@ A dark-themed Tkinter window with:
   and compares with buy & hold, fees, drawdown, and Sharpe included;
   the Value tab charts your recorded portfolio value over time;
   the Lab tab runs the AI Strategy Lab (goal box, backend dropdown,
-  rounds selector, live progress, leaderboard with out-of-sample
-  validation, Save top strategy button);
+  rounds and Hourly/Daily candles selectors, live progress with
+  per-round accepted/rejected diagnostics, leaderboard with
+  out-of-sample validation, Save top strategy and Copy results
+  buttons; Ctrl+A/Ctrl+C copy any list);
   the Coins tab lists your coins with a symbol/pair form and
   Add / Update / Remove / Reset buttons — click a coin
   in the list to fill the form;

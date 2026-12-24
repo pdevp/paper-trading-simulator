@@ -14,6 +14,7 @@ API keys come only from environment variables, never from code.
 """
 
 import ast
+import datetime
 import json
 import math
 import os
@@ -125,7 +126,32 @@ INDICATORS = ('rsi', 'sma', 'ema', 'price', 'volume_ratio')
 OPERATORS = ('<', '>', 'crosses_above', 'crosses_below')
 # Indicators that take a window; 'price' does not.
 WINDOWED = ('rsi', 'sma', 'ema', 'volume_ratio')
-MIN_WINDOW, MAX_WINDOW = 2, 336  # hours: 2h .. 2 weeks
+MIN_WINDOW = 2
+MAX_WINDOW = 336  # hourly cap (2 weeks); see INTERVALS for daily
+
+# Candle intervals the lab can run on. Windows are always counted in
+# candles; only the unit words, the window cap, and the Sharpe
+# annualization change. Daily mode gets ~720 candles from Kraken
+# (~2 years, several market regimes) instead of ~30 days hourly, so
+# the window cap is 200 days (the classic SMA200) — the development
+# slice is ~504 candles either way.
+INTERVALS = {
+    'hourly': {'unit': 'hours', 'unit_singular': 'hour',
+               'max_window': 336, 'periods_per_year': 24 * 365,
+               'kraken_minutes': 60},
+    'daily': {'unit': 'days', 'unit_singular': 'day',
+              'max_window': 200, 'periods_per_year': 365,
+              'kraken_minutes': 1440},
+}
+
+
+def normalize_interval(interval):
+    """'hourly' or 'daily' (default hourly); LabError otherwise."""
+    name = str(interval or 'hourly').strip().lower()
+    if name not in INTERVALS:
+        raise LabError(f"Unknown lab interval '{interval}'. "
+                       f"Choose 'hourly' or 'daily'.")
+    return name
 
 
 def _is_number(value):
@@ -133,17 +159,20 @@ def _is_number(value):
         and math.isfinite(value)
 
 
-def _clean_window(value, what):
+def _clean_window(value, what, interval='hourly'):
+    spec = INTERVALS[normalize_interval(interval)]
     if not _is_number(value) or int(value) != value:
-        raise ValueError(f"{what} window must be a whole number of hours.")
+        raise ValueError(f"{what} window must be a whole number of "
+                         f"{spec['unit']}.")
     window = int(value)
-    if not MIN_WINDOW <= window <= MAX_WINDOW:
+    if not MIN_WINDOW <= window <= spec['max_window']:
         raise ValueError(f"{what} window must be between {MIN_WINDOW} and "
-                         f"{MAX_WINDOW} hours, got {window}.")
+                         f"{spec['max_window']} {spec['unit']}, "
+                         f"got {window}.")
     return window
 
 
-def _clean_condition(raw, where):
+def _clean_condition(raw, where, interval='hourly'):
     if not isinstance(raw, dict):
         raise ValueError(f"{where} condition must be an object, "
                          f"got {type(raw).__name__}.")
@@ -158,7 +187,8 @@ def _clean_condition(raw, where):
                          f"Use one of: {', '.join(OPERATORS)}.")
     condition = {'indicator': indicator, 'op': op}
     if indicator in WINDOWED:
-        condition['window'] = _clean_window(raw.get('window'), indicator)
+        condition['window'] = _clean_window(raw.get('window'), indicator,
+                                            interval)
     has_value = raw.get('value') is not None
     has_compare = raw.get('compare_indicator') is not None
     if has_value == has_compare:
@@ -185,7 +215,7 @@ def _clean_condition(raw, where):
         condition['compare_indicator'] = compare
         if compare in WINDOWED:
             condition['compare_window'] = _clean_window(
-                raw.get('compare_window'), compare)
+                raw.get('compare_window'), compare, interval)
     return condition
 
 
@@ -199,12 +229,15 @@ def _clean_percent(raw, field, low, high):
     return float(value)
 
 
-def validate_strategy(obj):
+def validate_strategy(obj, interval='hourly'):
     """Validate one AI-proposed strategy; return a cleaned dict.
 
-    Raises ValueError with a clear, fixable message — the lab feeds
-    these back to the AI so the next round can correct itself.
+    interval sets the window unit and cap (hourly: 2-336 hours,
+    daily: 2-200 days). Raises ValueError with a clear, fixable
+    message — the lab feeds these back to the AI so the next round
+    can correct itself.
     """
+    interval = normalize_interval(interval)
     if not isinstance(obj, dict):
         raise ValueError(f"A strategy must be an object, "
                          f"got {type(obj).__name__}.")
@@ -222,9 +255,10 @@ def validate_strategy(obj):
                          f"at most 4 conditions.")
     strategy = {
         'name': name,
-        'entry': [_clean_condition(c, f"'{name}' entry")
+        'entry': [_clean_condition(c, f"'{name}' entry", interval)
                   for c in entry_raw],
-        'exit': [_clean_condition(c, f"'{name}' exit") for c in exit_raw],
+        'exit': [_clean_condition(c, f"'{name}' exit", interval)
+                 for c in exit_raw],
         'stop_loss_pct': _clean_percent(obj, 'stop_loss_pct', 0, 90),
         'take_profit_pct': _clean_percent(obj, 'take_profit_pct', 0, 500),
         'trailing_stop_pct': _clean_percent(obj, 'trailing_stop_pct', 0, 90),
@@ -242,13 +276,17 @@ def validate_strategy(obj):
     return strategy
 
 
-def _describe_condition(condition):
+def _describe_condition(condition, interval='hourly'):
     def label(indicator, window):
         if indicator == 'price':
             return 'price'
         if indicator == 'rsi':
             return f'RSI({window})'
         if indicator == 'volume_ratio':
+            # The average is over the condition's own window, in
+            # candles — say so in the interval's unit.
+            if normalize_interval(interval) == 'daily':
+                return f'volume vs its {window}-day average'
             return f'volume vs its {window}h average'
         return f'{indicator.upper()}({window})'
 
@@ -266,10 +304,12 @@ def _describe_condition(condition):
     return f'{left} {op_text} {right}'
 
 
-def describe_strategy(strategy):
+def describe_strategy(strategy, interval='hourly'):
     """Plain-English summary of a validated strategy."""
-    entry = ' AND '.join(_describe_condition(c) for c in strategy['entry'])
-    exits = [_describe_condition(c) for c in strategy['exit']]
+    entry = ' AND '.join(_describe_condition(c, interval)
+                         for c in strategy['entry'])
+    exits = [_describe_condition(c, interval)
+             for c in strategy['exit']]
     if strategy.get('stop_loss_pct') is not None:
         exits.append(f"stop-loss {strategy['stop_loss_pct']:g}%")
     if strategy.get('take_profit_pct') is not None:
@@ -338,8 +378,11 @@ def _condition_series(candles, condition, cache):
 
 
 def backtest_strategy(candles, strategy, starting_cash=STARTING_CASH,
-                      warmup_candles=None):
-    """Backtest a validated rule strategy on OHLC candles (hourly).
+                      warmup_candles=None, interval='hourly'):
+    """Backtest a validated rule strategy on OHLC candles.
+
+    interval ('hourly'/'daily') sets the window cap and the Sharpe
+    annualization; the candle math itself is interval-agnostic.
 
     Long-only. Entry: ALL entry conditions true at a candle's close ->
     buy position_pct of cash at that close. Exit: ANY exit condition
@@ -349,13 +392,14 @@ def backtest_strategy(candles, strategy, starting_cash=STARTING_CASH,
     up to the current candle — no lookahead.
 
     warmup_candles are earlier candles used ONLY to seed indicators
-    (a 336h SMA needs 336 closes before it exists); no trades or
+    (a 336-candle SMA needs 336 closes before it exists); no trades or
     equity are counted on them. Held-out validation passes the
     development candles here, so a long-window strategy can trade
     from the first held-out candle instead of sitting blind for most
     of the validation period.
     """
-    strategy = validate_strategy(strategy)
+    interval = normalize_interval(interval)
+    strategy = validate_strategy(strategy, interval)
     if len(candles) < 3:
         raise ValueError("Need at least 3 candles to backtest a strategy.")
     warmup = list(warmup_candles or [])
@@ -438,7 +482,8 @@ def backtest_strategy(candles, strategy, starting_cash=STARTING_CASH,
         variance = sum((r - mean) ** 2 for r in returns) / (len(returns) - 1)
         stdev = math.sqrt(variance)
         if stdev > 0:
-            sharpe = mean / stdev * math.sqrt(24 * 365)
+            sharpe = (mean / stdev * math.sqrt(
+                INTERVALS[interval]['periods_per_year']))
     return {
         'strategy': strategy['name'],
         'starting_cash': starting_cash,
@@ -688,46 +733,82 @@ def parse_strategies(text):
 
 # ---------- the lab loop ----------
 
-RULE_SCHEMA = """\
+def _rule_schema(interval='hourly'):
+    """Rule-language description for the prompt, in the interval's
+    units, with examples that are valid under its window cap."""
+    interval = normalize_interval(interval)
+    spec = INTERVALS[interval]
+    if interval == 'daily':
+        price_example = ('{"indicator": "price", "op": ">", '
+                         '"compare_indicator": "sma", '
+                         '"compare_window": 50}')
+        cross_example = ('{"indicator": "sma", "window": 20, '
+                         '"op": "crosses_above", '
+                         '"compare_indicator": "sma", '
+                         '"compare_window": 50}')
+        volume_example = ('{"indicator": "volume_ratio", "window": 20, '
+                          '"op": ">", "value": 1.5}')
+    else:
+        price_example = ('{"indicator": "price", "op": ">", '
+                         '"compare_indicator": "sma", '
+                         '"compare_window": 168}')
+        cross_example = ('{"indicator": "sma", "window": 24, '
+                         '"op": "crosses_above", '
+                         '"compare_indicator": "sma", '
+                         '"compare_window": 168}')
+        volume_example = ('{"indicator": "volume_ratio", "window": 24, '
+                          '"op": ">", "value": 1.5}')
+    return f"""\
 Each strategy is a JSON object with these fields:
 "name" (short string), "entry" (list of conditions, ALL must be true
 to buy), "exit" (list of conditions, ANY true sells; may be []),
 "stop_loss_pct", "take_profit_pct", "trailing_stop_pct" (numbers
 like 8 for 8%, or null), "position_pct" (10-100, % of cash per entry).
-Example: {"name": "Dip buyer", "entry": [{"indicator": "rsi", "window": 14, "op": "<", "value": 35}], "exit": [{"indicator": "rsi", "window": 14, "op": ">", "value": 65}], "stop_loss_pct": 8, "take_profit_pct": null, "trailing_stop_pct": null, "position_pct": 75}
+Example: {{"name": "Dip buyer", "entry": [{{"indicator": "rsi", "window": 14, "op": "<", "value": 35}}], "exit": [{{"indicator": "rsi", "window": 14, "op": ">", "value": 65}}], "stop_loss_pct": 8, "take_profit_pct": null, "trailing_stop_pct": null, "position_pct": 75}}
 A condition is one of:
-  {"indicator": "rsi", "window": 14, "op": "<", "value": 35}
-  {"indicator": "price", "op": ">", "compare_indicator": "sma", "compare_window": 168}
-  {"indicator": "sma", "window": 24, "op": "crosses_above", "compare_indicator": "sma", "compare_window": 168}
-  {"indicator": "volume_ratio", "window": 24, "op": ">", "value": 1.5}
+  {{"indicator": "rsi", "window": 14, "op": "<", "value": 35}}
+  {price_example}
+  {cross_example}
+  {volume_example}
 Indicators: rsi, sma, ema, price, volume_ratio (volume / its window average).
 Operators: "<", ">", "crosses_above", "crosses_below".
-Windows are in hours, 2-336. At most 4 entry and 4 exit conditions.
+Windows are in {spec['unit']}, {MIN_WINDOW}-{spec['max_window']}. At most 4 entry and 4 exit conditions.
 Every strategy needs an exit rule or a stop/take-profit."""
 
 
-def _data_summary(coin, candles):
+RULE_SCHEMA = _rule_schema('hourly')
+
+
+def _data_summary(coin, candles, interval='hourly'):
+    interval = normalize_interval(interval)
     closes = [c['close'] for c in candles]
     change = (closes[-1] / closes[0] - 1) * 100
     returns = [closes[i] / closes[i - 1] - 1 for i in range(1, len(closes))]
     mean = sum(returns) / len(returns) if returns else 0.0
     variance = (sum((r - mean) ** 2 for r in returns) / (len(returns) - 1)
                 if len(returns) > 1 else 0.0)
-    hourly_vol = math.sqrt(variance) * 100
-    return (f"{coin}, {len(candles)} hourly candles "
-            f"(~{len(candles) / 24:.0f} days) of development data. "
+    vol = math.sqrt(variance) * 100
+    if interval == 'daily':
+        span = f"~{len(candles) / 365:.1f} years"
+        vol_label = 'Daily'
+    else:
+        span = f"~{len(candles) / 24:.0f} days"
+        vol_label = 'Hourly'
+    return (f"{coin}, {len(candles)} {interval} candles "
+            f"({span}) of development data. "
             f"Price {closes[0]:g} -> {closes[-1]:g} ({change:+.1f}%). "
-            f"Hourly volatility ~{hourly_vol:.2f}%. "
+            f"{vol_label} volatility ~{vol:.2f}%. "
             f"Buy-and-hold over this period returns about {change:+.1f}% "
             f"before fees. Fees are 0.26% per trade.")
 
 
-def _round_prompt(goal, coin, dev_candles, history, proposals):
+def _round_prompt(goal, coin, dev_candles, history, proposals,
+                  interval='hourly'):
     lines = [
         f"Goal: {goal}",
-        f"Market data: {_data_summary(coin, dev_candles)}",
+        f"Market data: {_data_summary(coin, dev_candles, interval)}",
         "",
-        RULE_SCHEMA,
+        _rule_schema(interval),
         "",
     ]
     if history:
@@ -759,21 +840,108 @@ def _round_prompt(goal, coin, dev_candles, history, proposals):
     return '\n'.join(lines)
 
 
+def _rejection_category(error):
+    """Coarse bucket for a rejection reason, for the per-round
+    summary line ("2 duplicate, 1 window out of range"). The full
+    reason is still recorded and fed back to the AI."""
+    text = str(error).lower()
+    if 'duplicate' in text:
+        return 'duplicate'
+    if 'unknown indicator' in text or 'unknown compare_indicator' in text:
+        return 'unknown indicator'
+    if 'unknown operator' in text:
+        return 'unknown operator'
+    if 'window must be between' in text:
+        return 'window out of range'
+    if 'window must be a whole number' in text:
+        return 'bad window'
+    if 'position_pct' in text:
+        return 'bad position size'
+    if 'no way out' in text:
+        return 'no exit'
+    if 'entry' in text and ('non-empty' in text or 'at most 4' in text):
+        return 'bad entry list'
+    if "'exit' must be" in text:
+        return 'bad exit list'
+    if 'rsi value' in text or 'volume_ratio value' in text:
+        return 'value out of range'
+    if 'stop_loss_pct' in text or 'take_profit_pct' in text \
+            or 'trailing_stop_pct' in text:
+        return 'bad stop/take-profit'
+    if 'exactly one of' in text or 'mixes scales' in text:
+        return 'bad comparison'
+    if 'must be an object' in text or 'must be a number' in text:
+        return 'malformed strategy'
+    if 'did not parse' in text or 'no json' in text \
+            or 'empty' in text:
+        return 'unparseable reply'
+    return 'invalid rules'
+
+
+def _round_summary_line(round_no, accepted, rejected_errors,
+                        received, asked):
+    """One-line diagnostics for a round: how many proposals the
+    model actually returned, how many were accepted, and why the
+    rest were rejected (coarse counts)."""
+    parts = []
+    if received < asked:
+        parts.append(f"model returned {received} of {asked} asked")
+    elif received > asked:
+        parts.append(f"model returned {received}, using first {asked}")
+    counts = {}
+    for error in rejected_errors:
+        category = _rejection_category(error)
+        counts[category] = counts.get(category, 0) + 1
+    rejected = len(rejected_errors)
+    summary = f"Round {round_no}: {accepted} accepted, {rejected} rejected"
+    if counts:
+        detail = ', '.join(f"{n} {category}" for category, n in
+                           sorted(counts.items(),
+                                  key=lambda kv: (-kv[1], kv[0])))
+        summary += f" ({detail})"
+    if parts:
+        summary += f" — {'; '.join(parts)}"
+    return summary + '.'
+
+
+def _candle_date_range(candles):
+    """'2024-01-01 to 2025-12-20' from candle timestamps, or None.
+    Candles from fetch_candles carry 'time' (unix seconds); test
+    candles may not."""
+    times = [c.get('time') for c in (candles[:1] + candles[-1:])
+             if isinstance(c, dict) and c.get('time')]
+    if len(times) < 2:
+        return None
+    try:
+        first = datetime.datetime.fromtimestamp(
+            times[0], datetime.timezone.utc).date()
+        last = datetime.datetime.fromtimestamp(
+            times[-1], datetime.timezone.utc).date()
+    except (OverflowError, OSError, ValueError):
+        return None
+    return f"{first.isoformat()} to {last.isoformat()}"
+
+
 def run_lab(goal, coin, candles, backend='ollama', rounds=3,
-            proposals_per_round=6, chat_fn=None, progress=None):
+            proposals_per_round=6, chat_fn=None, progress=None,
+            interval='hourly'):
     """Run the propose -> backtest -> feedback loop.
 
-    candles: full hourly candle list; first 70% is development data,
-    last 30% is held out for validation. chat_fn(backend, messages)
-    returns AI text (defaults to chat()). progress(line) receives
-    human-readable updates. Returns a dict with the leaderboard
-    (best first; the top 5 strategies that actually traded carry
+    candles: full candle list at the chosen interval ('hourly'
+    ~30 days or 'daily' ~2 years from Kraken); first 70% is
+    development data, last 30% is held out for validation.
+    chat_fn(backend, messages) returns AI text (defaults to
+    chat()). progress(line) receives human-readable updates,
+    including a per-round accepted/rejected summary with coarse
+    rejection reasons. Returns a dict with the leaderboard (best
+    first; the top 5 strategies that actually traded carry
     out-of-sample results + overfit flag), per-round records, and
     split info including the in-sample buy-and-hold return.
     """
+    interval = normalize_interval(interval)
     if len(candles) < 100:
-        raise LabError(f"Need at least 100 hourly candles for the lab, "
-                       f"got {len(candles)}.")
+        raise LabError(f"Need at least 100 {interval} candles for "
+                       f"the lab, got {len(candles)}.")
     rounds = max(1, min(5, int(rounds)))
     proposals_per_round = max(1, min(8, int(proposals_per_round)))
     if chat_fn is None:
@@ -787,16 +955,20 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
                     * dev[-1]['close'] / dev[0]['close'] - 1) * 100
     split = {'dev_candles': len(dev),
              'held_out_candles': len(held_out),
+             'interval': interval,
+             'date_range': _candle_date_range(candles),
              'in_sample_buy_hold_pct': in_sample_bh}
 
     def report(line):
         if progress:
             progress(line)
 
-    report(f"Strategy Lab: {coin}, goal: {goal}")
-    report(f"Development data: {len(dev)} hourly candles; "
+    report(f"Strategy Lab: {coin} ({interval}), goal: {goal}")
+    date_range = split['date_range']
+    range_text = f" Covering {date_range}." if date_range else ''
+    report(f"Development data: {len(dev)} {interval} candles; "
            f"held-out validation: {len(held_out)} candles the AI "
-           f"never sees.")
+           f"never sees.{range_text}")
     history = []       # every proposal, valid or not, in order
     seen_keys = set()  # canonical keys of strategies already tried
     round_records = []
@@ -812,7 +984,7 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
                         'diverse and learn from results.'},
             {'role': 'user',
              'content': _round_prompt(goal, coin, dev, history,
-                                      proposals_per_round)},
+                                      proposals_per_round, interval)},
         ]
         # A reply that won't parse (or parses to nothing) earns up to
         # two corrective re-asks; models usually fix formatting when
@@ -856,6 +1028,9 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
                      'round': round_no}
             report(f"  ✗ Round {round_no}: reply never parsed — "
                    f"moving on.")
+            report('  ' + _round_summary_line(
+                round_no, 0, [entry['error']], 0,
+                proposals_per_round))
             history.append(entry)
             round_records.append({'round': round_no,
                                   'entries': [entry],
@@ -865,7 +1040,7 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
             name = (str(raw.get('name') or 'Unnamed')[:60]
                     if isinstance(raw, dict) else 'Unnamed')
             try:
-                strategy = validate_strategy(raw)
+                strategy = validate_strategy(raw, interval)
                 key = _strategy_key(strategy)
                 if key in seen_keys:
                     raise ValueError(
@@ -878,9 +1053,12 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
                          'round': round_no}
                 report(f"  ✗ {name}: invalid — {e}")
             else:
-                result = backtest_strategy(dev, strategy)
+                result = backtest_strategy(dev, strategy,
+                                           interval=interval)
                 entry = {'name': strategy['name'], 'strategy': strategy,
-                         'description': describe_strategy(strategy),
+                         'interval': interval,
+                         'description': describe_strategy(strategy,
+                                                          interval),
                          'in_sample': result,
                          'score': score_result(result),
                          'round': round_no, 'error': None}
@@ -890,7 +1068,21 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
                        f"{result['trade_count']} trades")
             history.append(entry)
             round_entries.append(entry)
-        round_records.append({'round': round_no, 'entries': round_entries})
+        accepted = sum(1 for e in round_entries if not e.get('error'))
+        rejected_errors = [e['error'] for e in round_entries
+                           if e.get('error')]
+        summary = _round_summary_line(round_no, accepted,
+                                      rejected_errors,
+                                      len(raw_strategies),
+                                      proposals_per_round)
+        report('  ' + summary)
+        round_records.append({'round': round_no,
+                              'entries': round_entries,
+                              'accepted': accepted,
+                              'rejected': len(rejected_errors),
+                              'received': len(raw_strategies),
+                              'asked': proposals_per_round,
+                              'summary': summary})
 
     leaderboard = sorted((e for e in history if not e.get('error')),
                          key=lambda e: e['score'], reverse=True)
@@ -901,6 +1093,7 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
                "Try again or switch backend/model.")
         return {
             'goal': goal, 'coin': coin, 'backend': backend,
+            'interval': interval,
             'leaderboard': [],
             'rounds': round_records,
             'invalid': [e for e in history if e.get('error')],
@@ -918,10 +1111,11 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
                "on held-out data.")
     for entry in to_validate:
         # Dev candles seed the indicators only; trades/equity count
-        # from the first held-out candle. Without this a 168h+ window
-        # is blind for most (336h: all) of the ~217 held-out candles.
+        # from the first held-out candle. Without this a long window
+        # (168+ hourly, 200 daily) is blind for most of the ~217
+        # held-out candles.
         oos = backtest_strategy(held_out, entry['strategy'],
-                                warmup_candles=dev)
+                                warmup_candles=dev, interval=interval)
         entry['out_of_sample'] = oos
         entry['overfit_reason'] = overfit_reason(entry['in_sample'],
                                                  oos)
@@ -932,6 +1126,7 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
                f"{flag}")
     return {
         'goal': goal, 'coin': coin, 'backend': backend,
+        'interval': interval,
         'leaderboard': leaderboard,
         'rounds': round_records,
         'invalid': [e for e in history if e.get('error')],
@@ -944,12 +1139,19 @@ def format_lab_result(result):
     bh = result['split'].get('in_sample_buy_hold_pct')
     bh_text = (f" In-sample buy & hold: {bh:+.2f}%."
                if bh is not None else '')
-    lines = [f"Strategy Lab — {result['coin']} — goal: {result['goal']}",
-             f"Developed on {result['split']['dev_candles']} hourly "
+    interval = normalize_interval(
+        result.get('interval')
+        or result['split'].get('interval') or 'hourly')
+    date_range = result['split'].get('date_range')
+    range_text = f" Covering {date_range}." if date_range else ''
+    lines = [f"Strategy Lab — {result['coin']} ({interval}) — "
+             f"goal: {result['goal']}",
+             f"Developed on {result['split']['dev_candles']} {interval} "
              f"candles, validated on {result['split']['held_out_candles']} "
-             f"held-out candles. Ranked by return minus half the max "
-             f"drawdown; fees included.{bh_text} Strategies that "
-             f"never traded rank last and are not validated."]
+             f"held-out candles.{range_text} Ranked by return minus "
+             f"half the max drawdown; fees included.{bh_text} "
+             f"Strategies that never traded rank last and are not "
+             f"validated."]
     if not result['leaderboard']:
         lines.append("No valid strategies were produced — the AI's "
                      "replies never parsed or never validated. Try "
@@ -991,9 +1193,12 @@ def save_strategy(portfolio, entry):
     """
     portfolio.setdefault('strategies', [])
     if isinstance(entry, dict) and 'strategy' in entry:
-        strategy = validate_strategy(entry['strategy'])
+        interval = normalize_interval(entry.get('interval')
+                                      or 'hourly')
+        strategy = validate_strategy(entry['strategy'], interval)
         record = {'name': strategy['name'], 'strategy': strategy,
-                  'description': describe_strategy(strategy),
+                  'interval': interval,
+                  'description': describe_strategy(strategy, interval),
                   'coin': entry.get('coin'),
                   'in_sample_pct': (entry.get('in_sample') or {})
                   .get('return_pct'),
@@ -1001,9 +1206,13 @@ def save_strategy(portfolio, entry):
                   .get('return_pct'),
                   'overfit': bool(entry.get('overfit'))}
     else:
-        strategy = validate_strategy(entry)
+        interval = normalize_interval(
+            entry.get('interval') if isinstance(entry, dict)
+            else 'hourly')
+        strategy = validate_strategy(entry, interval)
         record = {'name': strategy['name'], 'strategy': strategy,
-                  'description': describe_strategy(strategy),
+                  'interval': interval,
+                  'description': describe_strategy(strategy, interval),
                   'coin': None, 'in_sample_pct': None,
                   'out_of_sample_pct': None, 'overfit': False}
     portfolio['strategies'] = [s for s in portfolio['strategies']

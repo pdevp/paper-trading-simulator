@@ -74,6 +74,7 @@ class PaperTradeApp:
         self.lab_queue = queue.Queue()
         self.lab_running = False
         self.list_items = []  # (kind, id) per listbox line, for double-click
+        self._list_view = None  # view currently rendered in the listbox
         self.coin_map = {}
         self.ws_queue = queue.Queue()  # ticks from the stream thread
         self.ws_app = None
@@ -415,45 +416,89 @@ class PaperTradeApp:
             lab_row, self.lab_backend_var,
             *[ai_strategy.BACKEND_LABELS[b] for b in ai_strategy.BACKENDS])
         backend_menu.config(bg=BG, fg=FG, relief='flat',
-                            font=("Segoe UI", 10),
+                            font=("Segoe UI", 9),
                             activebackground=ACCENT)
         backend_menu['menu'].config(bg=PANEL, fg=FG)
-        backend_menu.pack(side='left', padx=(0, 8))
+        backend_menu.pack(side='left', padx=(0, 6))
         tk.Label(lab_row, text="Rounds", bg=PANEL, fg=FG,
                  font=("Segoe UI", 10)).pack(side='left', padx=(0, 4))
         self.lab_rounds_var = tk.StringVar(value='3')
         rounds_menu = tk.OptionMenu(lab_row, self.lab_rounds_var,
                                     '1', '2', '3', '4', '5')
         rounds_menu.config(bg=BG, fg=FG, relief='flat',
-                           font=("Segoe UI", 10), activebackground=ACCENT)
+                           font=("Segoe UI", 9), activebackground=ACCENT)
         rounds_menu['menu'].config(bg=PANEL, fg=FG)
-        rounds_menu.pack(side='left', padx=(0, 8))
+        rounds_menu.pack(side='left', padx=(0, 6))
+        tk.Label(lab_row, text="Candles", bg=PANEL, fg=FG,
+                 font=("Segoe UI", 10)).pack(side='left', padx=(0, 4))
+        # Hourly = ~30 days of candles; Daily = ~2 years. Hourly
+        # stays the default so nothing changes unless chosen.
+        self.lab_interval_var = tk.StringVar(value='Hourly')
+        interval_menu = tk.OptionMenu(lab_row, self.lab_interval_var,
+                                      'Hourly', 'Daily')
+        interval_menu.config(bg=BG, fg=FG, relief='flat',
+                             font=("Segoe UI", 9),
+                             activebackground=ACCENT)
+        interval_menu['menu'].config(bg=PANEL, fg=FG)
+        interval_menu.pack(side='left', padx=(0, 6))
+        tk.Label(lab_row, text="(Hourly ~30d, Daily ~2y)",
+                 bg=PANEL, fg=MUTED,
+                 font=("Segoe UI", 9)).pack(side='left')
+        # Buttons on their own row: with the Candles selector added,
+        # one row clipped Copy results at the default window size.
+        lab_btn_row = tk.Frame(lab_inner, bg=PANEL)
+        lab_btn_row.pack(fill='x', pady=(6, 0))
         self.lab_run_btn = tk.Button(
-            lab_row, text="Run Lab", command=self.gui_run_lab,
-            bg=ACCENT, fg=FG, font=("Segoe UI", 10, "bold"),
-            relief='flat', padx=10)
-        self.lab_run_btn.pack(side='left', padx=(0, 6))
+            lab_btn_row, text="Run Lab", command=self.gui_run_lab,
+            bg=ACCENT, fg=FG, font=("Segoe UI", 9, "bold"),
+            relief='flat', padx=7)
+        self.lab_run_btn.pack(side='left', padx=(0, 5))
         self.lab_save_btn = tk.Button(
-            lab_row, text="Save top strategy",
+            lab_btn_row, text="Save top strategy",
             command=self.gui_save_top_strategy, bg=BG, fg=FG,
-            font=("Segoe UI", 10, "bold"), relief='flat', padx=8,
+            font=("Segoe UI", 9, "bold"), relief='flat', padx=6,
             state='disabled')
-        self.lab_save_btn.pack(side='left')
+        self.lab_save_btn.pack(side='left', padx=(0, 5))
+        self.lab_copy_btn = tk.Button(
+            lab_btn_row, text="Copy results", command=self.gui_copy_lab_results,
+            bg=BG, fg=FG, font=("Segoe UI", 9, "bold"),
+            relief='flat', padx=6)
+        self.lab_copy_btn.pack(side='left')
 
         list_frame = tk.Frame(right, bg=BG)
         self.list_frame = list_frame
         list_frame.pack(fill='both', expand=True, pady=(6, 4))
         scrollbar = tk.Scrollbar(list_frame)
         scrollbar.pack(side='right', fill='y')
-        self.listbox = tk.Listbox(list_frame, font=("Consolas", 9), bg=PANEL,
-                                  fg=FG, relief='flat', highlightthickness=0,
-                                  yscrollcommand=scrollbar.set)
+        hscrollbar = tk.Scrollbar(list_frame, orient='horizontal')
+        hscrollbar.pack(side='bottom', fill='x')
+        self.listbox = tk.Listbox(
+            list_frame, font=("Consolas", 9), bg=PANEL, fg=FG,
+            relief='flat', highlightthickness=0,
+            selectmode='extended', selectbackground=ACCENT,
+            selectforeground=FG, exportselection=False, activestyle='none',
+            yscrollcommand=scrollbar.set, xscrollcommand=hscrollbar.set)
         self.listbox.pack(side='left', fill='both', expand=True)
         scrollbar.config(command=self.listbox.yview)
+        hscrollbar.config(command=self.listbox.xview)
         # Double-click a pending order to cancel it, an alert to delete it.
         self.listbox.bind('<Double-Button-1>', self.on_list_double_click)
         # Clicking a coin in the Coins view fills the management form.
         self.listbox.bind('<<ListboxSelect>>', self.on_list_select)
+        # Copyable lists: click a list, Ctrl+A selects every line,
+        # Ctrl+C copies the selection (or all lines if none selected).
+        self.listbox.bind('<Control-a>', self.on_list_select_all)
+        self.listbox.bind('<Control-A>', self.on_list_select_all)
+        self.listbox.bind('<Control-c>', self.on_list_copy)
+        self.listbox.bind('<Control-C>', self.on_list_copy)
+        self.listbox.bind('<<Copy>>', self.on_list_copy)
+        # Mouse wheel (Windows/macOS delta; Linux Button-4/5).
+        self.listbox.bind('<MouseWheel>', self.on_list_mousewheel)
+        self.listbox.bind('<Shift-MouseWheel>', self.on_list_mousewheel)
+        self.listbox.bind('<Button-4>', self.on_list_mousewheel)
+        self.listbox.bind('<Button-5>', self.on_list_mousewheel)
+        self.listbox.bind('<Shift-Button-4>', self.on_list_mousewheel)
+        self.listbox.bind('<Shift-Button-5>', self.on_list_mousewheel)
 
         # Portfolio value chart, swapped in for the list in Value view.
         self.value_canvas = tk.Canvas(right, bg=PANEL, highlightthickness=0)
@@ -480,6 +525,72 @@ class PaperTradeApp:
 
     def set_status(self, text, color=MUTED):
         self.status_label.config(text=text, fg=color)
+
+    # ---------- copyable lists ----------
+
+    def _copy_lines_to_clipboard(self, lines, description):
+        text = "\n".join(str(line) for line in lines)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update_idletasks()
+        noun = "line" if len(lines) == 1 else "lines"
+        self.set_status(f"Copied {len(lines)} {noun} to clipboard "
+                        f"({description}).", GREEN)
+        return text
+
+    def gui_copy_lab_results(self):
+        """Copy every Lab line, including saved strategies mid-run."""
+        lines = list(self.listbox.get(0, tk.END)) \
+            if self.view == 'lab' else list(self.lab_lines)
+        if self.lab_running:
+            # Saved strategies are hidden from the list while a run is
+            # in progress; include them in the copied text anyway.
+            saved = ai_strategy.list_strategies(load_portfolio())
+            if saved:
+                lines = lines + ["", f"Saved strategies ({len(saved)}):"]
+                for i, record in enumerate(saved, 1):
+                    interval = record.get('interval') or 'hourly'
+                    lines.append(f"  {i}. {record['name']} "
+                                 f"({interval})")
+                    lines.append(f"     {record.get('description', '')}")
+        return self._copy_lines_to_clipboard(lines, "all Lab results")
+
+    def on_list_select_all(self, _event=None):
+        if self.listbox.size():
+            self.listbox.selection_set(0, tk.END)
+            self.listbox.activate(0)
+        self.set_status(f"Selected all {self.listbox.size()} lines — "
+                        "Ctrl+C copies them.", GREEN)
+        return 'break'
+
+    def on_list_copy(self, _event=None):
+        selection = self.listbox.curselection()
+        if selection:
+            lines = [self.listbox.get(i) for i in selection]
+            description = "selected lines"
+        else:
+            lines = list(self.listbox.get(0, tk.END))
+            description = "all lines; none were selected"
+        self._copy_lines_to_clipboard(lines, description)
+        return 'break'
+
+    def on_list_mousewheel(self, event):
+        # Shift+wheel scrolls sideways for long leaderboard lines.
+        horizontal = bool(getattr(event, 'state', 0) & 0x0001)
+        if getattr(event, 'num', None) in (4, 5):
+            units = -3 if event.num == 4 else 3
+        else:
+            delta = getattr(event, 'delta', 0)
+            if not delta:
+                return 'break'
+            # Windows reports multiples of 120; macOS small deltas.
+            units = -int(delta / 120) * 3 if abs(delta) >= 120 \
+                else (-3 if delta > 0 else 3)
+        if horizontal:
+            self.listbox.xview_scroll(units, 'units')
+        else:
+            self.listbox.yview_scroll(units, 'units')
+        return 'break'
 
     def set_amount(self, dollars):
         self.amount_entry.delete(0, tk.END)
@@ -592,6 +703,33 @@ class PaperTradeApp:
         self.show_list(portfolio)
 
     def show_list(self, portfolio):
+        # Live ticks rebuild the list several times a second. Preserve
+        # the user's scroll position and selection within a view, so
+        # they can scroll up and read/copy earlier lines; only follow
+        # the bottom when they were already there (or just switched to
+        # a view that normally opens at its newest line).
+        same_view = self._list_view == self.view
+        y_first, y_last = self.listbox.yview()
+        x_first = self.listbox.xview()[0]
+        selection = self.listbox.curselection() if same_view else ()
+        was_at_bottom = y_last >= 0.999
+        self._show_list_content(portfolio)
+        self._list_view = self.view
+        if self.view == 'value':
+            return
+        size = self.listbox.size()
+        for index in selection:
+            if index < size:
+                self.listbox.selection_set(index)
+        if same_view:
+            self.listbox.xview_moveto(x_first)
+            if was_at_bottom and self.view in (
+                    'history', 'orders', 'alerts', 'lab'):
+                self.listbox.see(tk.END)
+            else:
+                self.listbox.yview_moveto(y_first)
+
+    def _show_list_content(self, portfolio):
         for view, btn in [('history', self.history_btn),
                           ('report', self.report_btn),
                           ('orders', self.orders_btn),
@@ -653,9 +791,14 @@ class PaperTradeApp:
         if self.view == 'lab':
             lines = self.lab_lines or [
                 "The AI proposes rule strategies (never code); the app",
-                "backtests each on the first 70% of hourly candles and",
-                "validates the top 3 on the held-out 30% — strategies",
-                "that only worked in-sample get an overfit warning.",
+                "backtests each on the first 70% of candles and",
+                "validates the top 5 traded on the held-out 30% —",
+                "strategies that only worked in-sample get an",
+                "overfit warning. Each round reports how many",
+                "proposals were accepted/rejected, and why.",
+                "",
+                "Candles: Hourly = ~30 days; Daily = ~2 years",
+                "(several market regimes — the sterner test).",
                 "",
                 "Pick a coin in the trade panel, write a goal, choose a",
                 "backend, and click Run Lab. Ollama runs locally",
@@ -670,6 +813,8 @@ class PaperTradeApp:
                     stats = []
                     if record.get('coin'):
                         stats.append(record['coin'])
+                    # Pre-daily-mode saves have no interval: hourly.
+                    stats.append(record.get('interval') or 'hourly')
                     if record.get('out_of_sample_pct') is not None:
                         stats.append(
                             f"out-of-sample "
@@ -712,11 +857,14 @@ class PaperTradeApp:
             self.list_items.append(None)
         self.listbox.see(tk.END)
 
-    def on_list_double_click(self, _event):
-        selection = self.listbox.curselection()
-        if not selection:
-            return
-        index = selection[0]
+    def on_list_double_click(self, event):
+        if getattr(event, 'y', None) is not None and self.listbox.size():
+            index = self.listbox.nearest(event.y)
+        else:
+            selection = self.listbox.curselection()
+            if not selection:
+                return
+            index = selection[0]
         if index >= len(self.list_items) or not self.list_items[index]:
             return
         kind, item_id = self.list_items[index]
@@ -1044,6 +1192,7 @@ class PaperTradeApp:
                        in ai_strategy.BACKEND_LABELS.items()
                        if text == label)
         rounds = int(self.lab_rounds_var.get())
+        interval = self.lab_interval_var.get().lower()
         coin_map = dict(self.coin_map)
         self.lab_running = True
         self.lab_result = None
@@ -1051,17 +1200,22 @@ class PaperTradeApp:
         self.lab_run_btn.config(state='disabled', text='Running...')
         self.lab_save_btn.config(state='disabled')
         self.show_list(load_portfolio())
-        self.set_status(f"Strategy Lab running for {coin} via {label} "
+        self.set_status(f"Strategy Lab running for {coin} "
+                        f"({interval}) via {label} "
                         f"— the window stays usable.")
 
         def work():
             try:
-                candles = fetch_candles(coin, interval=60,
-                                        coin_map=coin_map)
+                candles = fetch_candles(
+                    coin,
+                    interval=ai_strategy.INTERVALS[interval]
+                    ['kraken_minutes'],
+                    coin_map=coin_map)
                 result = ai_strategy.run_lab(
                     goal, coin, candles, backend=backend, rounds=rounds,
                     progress=lambda line: self.lab_queue.put(
-                        ('line', line)))
+                        ('line', line)),
+                    interval=interval)
                 self.lab_queue.put(('done', result))
             except (requests.exceptions.RequestException, KrakenError,
                     ai_strategy.LabError) as e:
@@ -1108,6 +1262,7 @@ class PaperTradeApp:
             return
         top = dict(self.lab_result['leaderboard'][0])
         top['coin'] = self.lab_result['coin']
+        top['interval'] = self.lab_result.get('interval', 'hourly')
         portfolio = load_portfolio()
         record = ai_strategy.save_strategy(portfolio, top)
         save_portfolio(portfolio)
@@ -1510,7 +1665,7 @@ class PaperTradeApp:
         if self.view != 'coins':
             return
         selection = self.listbox.curselection()
-        if not selection:
+        if len(selection) != 1:
             return
         index = selection[0]
         if index >= len(self.list_items) or not self.list_items[index]:

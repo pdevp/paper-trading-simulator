@@ -549,7 +549,8 @@ class TestFetchCandles(unittest.TestCase):
             candles = pt.fetch_candles('BTC', interval=1)
             closes = pt.fetch_ohlc('BTC', interval=1)
         self.assertIn('interval=1', get.call_args[0][0])
-        self.assertEqual(candles[0], {'open': 100.0, 'high': 110.0,
+        self.assertEqual(candles[0], {'time': 1700000000,
+                                      'open': 100.0, 'high': 110.0,
                                       'low': 90.0, 'close': 105.0,
                                       'volume': 1.5})
         self.assertEqual(candles[1]['volume'], 2.0)
@@ -1368,11 +1369,211 @@ class TestSavedStrategies(unittest.TestCase):
 class TestLabCliParsing(unittest.TestCase):
     def test_parse_lab_args_flexible(self):
         coin_map = pt.get_coins(fresh_portfolio())
-        coin, backend, rounds, goal = pt.parse_lab_args(
+        coin, backend, rounds, interval, goal = pt.parse_lab_args(
             ['ETH', 'cloudflare', '2', 'beat', 'the', 'market'], coin_map)
-        self.assertEqual((coin, backend, rounds),
-                         ('ETH', 'cloudflare', 2))
+        self.assertEqual((coin, backend, rounds, interval),
+                         ('ETH', 'cloudflare', 2, 'hourly'))
         self.assertEqual(goal, 'beat the market')
-        coin, backend, rounds, goal = pt.parse_lab_args([], coin_map)
-        self.assertEqual((backend, rounds), ('ollama', 3))
+        coin, backend, rounds, interval, goal = pt.parse_lab_args(
+            [], coin_map)
+        self.assertEqual((backend, rounds, interval),
+                         ('ollama', 3, 'hourly'))
         self.assertTrue(goal)
+
+    def test_parse_lab_args_daily_interval(self):
+        coin_map = pt.get_coins(fresh_portfolio())
+        coin, backend, rounds, interval, goal = pt.parse_lab_args(
+            ['BTC', 'cloudflare', '5', 'daily', 'lose', 'less'],
+            coin_map)
+        self.assertEqual((coin, backend, rounds, interval),
+                         ('BTC', 'cloudflare', 5, 'daily'))
+        self.assertEqual(goal, 'lose less')
+        # Interval token works in any pre-goal position; explicit
+        # hourly too. 'daily' inside the goal text stays goal text.
+        _, _, _, interval, goal = pt.parse_lab_args(
+            ['daily', 'ETH', 'goal', 'words'], coin_map)
+        self.assertEqual(interval, 'daily')
+        _, _, _, interval, goal = pt.parse_lab_args(
+            ['ETH', 'hourly', 'check', 'daily', 'trend'], coin_map)
+        self.assertEqual(interval, 'hourly')
+        self.assertEqual(goal, 'check daily trend')
+
+
+class TestLabDailyMode(unittest.TestCase):
+    """Daily-candle lab mode + per-round rejection diagnostics."""
+
+    def _strategy(self, name='Daily trend', window=50):
+        return {'name': name, 'entry': [
+                    {'indicator': 'sma', 'window': 20,
+                     'op': 'crosses_above',
+                     'compare_indicator': 'sma',
+                     'compare_window': window}],
+                'exit': [{'indicator': 'sma', 'window': 20,
+                          'op': 'crosses_below',
+                          'compare_indicator': 'sma',
+                          'compare_window': window}],
+                'position_pct': 50}
+
+    def test_window_cap_daily_vs_hourly(self):
+        big = self._strategy(window=250)
+        # 250 is a fine hourly window, too large for daily (cap 200).
+        ai.validate_strategy(big)
+        ai.validate_strategy(big, 'hourly')
+        with self.assertRaises(ValueError) as ctx:
+            ai.validate_strategy(big, 'daily')
+        self.assertIn('between 2 and 200 days', str(ctx.exception))
+        # SMA200 itself is allowed daily.
+        ai.validate_strategy(self._strategy(window=200), 'daily')
+
+    def test_daily_prompt_units_and_cap(self):
+        candles = make_candles([100 + i * 0.1 for i in range(300)])
+        prompts = []
+
+        def fake_chat(backend, messages):
+            prompts.append(messages[-1]['content'])
+            return json.dumps([self._strategy()])
+
+        result = ai.run_lab('goal', 'BTC', candles, rounds=1,
+                            proposals_per_round=1, chat_fn=fake_chat,
+                            interval='daily')
+        self.assertIn('Windows are in days, 2-200', prompts[0])
+        self.assertIn('daily candles', prompts[0])
+        self.assertIn('Daily volatility', prompts[0])
+        self.assertNotIn('168', prompts[0])  # hourly examples gone
+        self.assertEqual(result['interval'], 'daily')
+        self.assertEqual(result['split']['interval'], 'daily')
+        lines = ai.format_lab_result(result)
+        self.assertIn('BTC (daily)', lines[0])
+        self.assertIn('daily candles', lines[1])
+
+    def test_hourly_prompt_unchanged(self):
+        candles = make_candles([100 + i * 0.1 for i in range(300)])
+        prompts = []
+
+        def fake_chat(backend, messages):
+            prompts.append(messages[-1]['content'])
+            return json.dumps([self._strategy()])
+
+        result = ai.run_lab('goal', 'BTC', candles, rounds=1,
+                            proposals_per_round=1, chat_fn=fake_chat)
+        self.assertIn('Windows are in hours, 2-336', prompts[0])
+        self.assertIn('hourly candles', prompts[0])
+        self.assertEqual(result['interval'], 'hourly')
+
+    def test_volume_ratio_label_units(self):
+        strategy = {'name': 'Vol', 'entry': [
+                        {'indicator': 'volume_ratio', 'window': 24,
+                         'op': '>', 'value': 1.5}],
+                    'stop_loss_pct': 5}
+        hourly = ai.describe_strategy(
+            ai.validate_strategy(strategy), 'hourly')
+        daily = ai.describe_strategy(
+            ai.validate_strategy(strategy, 'daily'), 'daily')
+        self.assertIn('volume vs its 24h average', hourly)
+        self.assertIn('volume vs its 24-day average', daily)
+
+    def test_sharpe_annualization_per_interval(self):
+        # Same candles/strategy: daily Sharpe = hourly / sqrt(24),
+        # since hourly annualizes with sqrt(24*365), daily sqrt(365).
+        closes = [100 + (i % 7) * 2 - i * 0.05 for i in range(120)]
+        candles = make_candles(closes)
+        strategy = {'name': 'Always in', 'entry': [
+                        {'indicator': 'price', 'op': '>', 'value': 1}],
+                    'stop_loss_pct': 90}
+        hourly = ai.backtest_strategy(candles, strategy)
+        daily = ai.backtest_strategy(candles, strategy,
+                                     interval='daily')
+        self.assertNotEqual(hourly['sharpe'], 0.0)
+        self.assertAlmostEqual(hourly['sharpe'] / daily['sharpe'],
+                               24 ** 0.5, places=6)
+        self.assertEqual(hourly['return_pct'], daily['return_pct'])
+
+    def test_rejection_summary_categories(self):
+        candles = make_candles([100 + i * 0.5 for i in range(200)])
+        good = self._strategy('Good one')
+        proposals = [
+            good,
+            dict(good, name='Clone'),  # duplicate
+            {'name': 'Bad indicator', 'entry': [
+                {'indicator': 'macd', 'op': '<', 'value': 1}],
+             'stop_loss_pct': 5},
+            self._strategy('Too wide', window=250),  # daily cap
+        ]
+        progress = []
+        result = ai.run_lab(
+            'goal', 'BTC', candles, rounds=1, proposals_per_round=6,
+            chat_fn=lambda b, m: json.dumps(proposals),
+            progress=progress.append, interval='daily')
+        summary = [line for line in progress
+                   if 'accepted' in line]
+        self.assertEqual(len(summary), 1)
+        self.assertIn('Round 1: 1 accepted, 3 rejected', summary[0])
+        self.assertIn('1 duplicate', summary[0])
+        self.assertIn('1 unknown indicator', summary[0])
+        self.assertIn('1 window out of range', summary[0])
+        # Model returned fewer than asked: say so.
+        self.assertIn('model returned 4 of 6 asked', summary[0])
+        record = result['rounds'][0]
+        self.assertEqual((record['accepted'], record['rejected'],
+                          record['received'], record['asked']),
+                         (1, 3, 4, 6))
+        # Full reasons still recorded for the AI feedback loop.
+        self.assertEqual(len(result['invalid']), 3)
+
+    def test_rejection_summary_full_house(self):
+        line = ai._round_summary_line(2, 6, [], 6, 6)
+        self.assertEqual(line, 'Round 2: 6 accepted, 0 rejected.')
+        line = ai._round_summary_line(
+            3, 0, ['duplicate of a strategy already tried'] * 2
+            + ["unknown operator '~~'"], 3, 6)
+        self.assertIn('0 accepted, 3 rejected', line)
+        self.assertIn('2 duplicate', line)
+        self.assertIn('1 unknown operator', line)
+        self.assertIn('model returned 3 of 6 asked', line)
+
+    def test_saved_strategy_interval_round_trip(self):
+        portfolio = fresh_portfolio()
+        record = ai.save_strategy(portfolio, {
+            'strategy': self._strategy(), 'coin': 'BTC',
+            'interval': 'daily',
+            'in_sample': {'return_pct': 5.0},
+            'out_of_sample': {'return_pct': 2.0}, 'overfit': False})
+        self.assertEqual(record['interval'], 'daily')
+        self.assertEqual(ai.list_strategies(portfolio)[0]['interval'],
+                         'daily')
+        # A daily strategy with a 200-day window saves fine (it
+        # would fail hourly validation only above 336; 250 fails
+        # daily validation at save time too).
+        with self.assertRaises(ValueError):
+            ai.save_strategy(portfolio, {
+                'strategy': self._strategy(window=250),
+                'interval': 'daily'})
+
+    def test_saved_strategy_legacy_defaults_hourly(self):
+        portfolio = fresh_portfolio()
+        record = ai.save_strategy(portfolio, GOOD_STRATEGY)
+        self.assertEqual(record['interval'], 'hourly')
+        # Legacy record without the key displays as hourly in CLI.
+        portfolio['strategies'] = [{
+            'name': 'Old save', 'strategy': GOOD_STRATEGY,
+            'description': 'x', 'coin': 'BTC'}]
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            pt.strategies_command(portfolio, [])
+        self.assertIn('Old save  (BTC, hourly)', out.getvalue())
+
+    def test_date_range_in_header(self):
+        candles = make_candles([100 + i * 0.1 for i in range(300)])
+        start = 1704067200  # 2024-01-01 UTC
+        for i, candle in enumerate(candles):
+            candle['time'] = start + i * 86400
+        result = ai.run_lab(
+            'goal', 'BTC', candles, rounds=1, proposals_per_round=1,
+            chat_fn=lambda b, m: json.dumps([self._strategy()]),
+            interval='daily')
+        self.assertEqual(result['split']['date_range'],
+                         '2024-01-01 to 2024-10-26')
+        lines = ai.format_lab_result(result)
+        self.assertIn('Covering 2024-01-01 to 2024-10-26', lines[1])

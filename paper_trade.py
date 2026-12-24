@@ -208,17 +208,19 @@ CHART_RANGES = {
 def fetch_candles(coin, interval=60, coin_map=None):
     """Full OHLC candles for a coin, oldest first.
 
-    Each candle is {'open', 'high', 'low', 'close', 'volume'} floats.
-    interval
-    is the candle size in minutes (1, 5, 15, 30, 60, ...); Kraken
-    returns at most the most recent 720 candles.
+    Each candle is {'time', 'open', 'high', 'low', 'close',
+    'volume'}; time is the candle start in unix seconds. interval
+    is the candle size in minutes (1, 5, 15, 30, 60, 1440 daily,
+    ...); Kraken returns at most the most recent 720 candles, so
+    daily candles reach back about two years.
     """
     pair, key = (coin_map or DEFAULT_COINS)[coin]
     response = requests.get(
         f'https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval}')
     candles = _kraken_result(response.json())[key]
-    return [{'open': float(c[1]), 'high': float(c[2]),
-             'low': float(c[3]), 'close': float(c[4]),
+    return [{'time': int(c[0]), 'open': float(c[1]),
+             'high': float(c[2]), 'low': float(c[3]),
+             'close': float(c[4]),
              'volume': float(c[6]) if len(c) > 6 else 0.0}
             for c in candles]
 
@@ -1976,15 +1978,18 @@ def backtest_command(portfolio, args):
 
 
 def parse_lab_args(args, coin_map):
-    """Parse `lab [COIN] [backend] [rounds] goal words...` flexibly.
+    """Parse `lab [COIN] [backend] [rounds] [hourly|daily] goal...`.
 
-    Returns (coin, backend, rounds, goal). Coin/backend/rounds may
-    appear in any order before the goal; everything else is goal text.
+    Returns (coin, backend, rounds, interval, goal).
+    Coin/backend/rounds/interval may appear in any order before the
+    goal; everything else is goal text. Interval defaults to
+    'hourly' (~30 days of candles); 'daily' uses ~2 years.
     """
     import ai_strategy
     coin = default_coin(coin_map)
     backend = 'ollama'
     rounds = 3
+    interval = 'hourly'
     goal_words = []
     for arg in args:
         lowered = arg.lower()
@@ -1992,25 +1997,31 @@ def parse_lab_args(args, coin_map):
             coin = arg.upper()
         elif not goal_words and lowered in ai_strategy.BACKENDS:
             backend = lowered
+        elif not goal_words and lowered in ai_strategy.INTERVALS:
+            interval = lowered
         elif not goal_words and lowered.isdigit() and 1 <= int(lowered) <= 5:
             rounds = int(lowered)
         else:
             goal_words.append(arg)
     goal = ' '.join(goal_words).strip() or (
         'Beat buy-and-hold with lower drawdown')
-    return coin, backend, rounds, goal
+    return coin, backend, rounds, interval, goal
 
 
 def lab_command(portfolio, args):
     """AI Strategy Lab: AI proposes rule strategies, we backtest them."""
     import ai_strategy
     coin_map = get_coins(portfolio)
-    coin, backend, rounds, goal = parse_lab_args(args, coin_map)
+    coin, backend, rounds, interval, goal = parse_lab_args(args,
+                                                           coin_map)
     try:
-        candles = fetch_candles(coin, interval=60, coin_map=coin_map)
+        candles = fetch_candles(
+            coin,
+            interval=ai_strategy.INTERVALS[interval]['kraken_minutes'],
+            coin_map=coin_map)
         result = ai_strategy.run_lab(
             goal, coin, candles, backend=backend, rounds=rounds,
-            progress=print)
+            progress=print, interval=interval)
     except (requests.exceptions.RequestException, KrakenError,
             ai_strategy.LabError) as e:
         print(f"Error: {e}")
@@ -2022,6 +2033,7 @@ def lab_command(portfolio, args):
         return
     top = result['leaderboard'][0]
     top['coin'] = coin
+    top['interval'] = result.get('interval', 'hourly')
     answer = input(f"\nSave top strategy '{top['name']}' to your "
                    f"portfolio? [y/N] ")
     if answer.strip().lower() in ('y', 'yes'):
@@ -2054,6 +2066,9 @@ def strategies_command(portfolio, args):
         stats = []
         if record.get('coin'):
             stats.append(record['coin'])
+        # Strategies saved before daily mode have no interval;
+        # they were all hourly.
+        stats.append(record.get('interval') or 'hourly')
         if record.get('in_sample_pct') is not None:
             stats.append(f"in-sample {record['in_sample_pct']:+.2f}%")
         if record.get('out_of_sample_pct') is not None:
@@ -2160,7 +2175,8 @@ def main():
               "value-history | backtest [COIN] [fast_hours] [slow_hours] | "
               "backtest rsi [COIN] | backtest sweep [COIN] | "
               "lab [COIN] [ollama|cloudflare|exaone|gemini] [rounds] "
-              "<goal...> | strategies [delete <number>]]")
+              "[hourly|daily] <goal...> | "
+              "strategies [delete <number>]]")
         print(f"Coins: {', '.join(get_coins(portfolio))}")
 
 
