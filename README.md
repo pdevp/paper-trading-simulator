@@ -67,6 +67,9 @@ cd paper-trading-simulator
 | `python paper_trade.py lab BTC ollama 3 "beat buy-and-hold, low drawdown"` | AI Strategy Lab on hourly candles (~30 days): AI proposes rule strategies, app backtests them |
 | `python paper_trade.py lab BTC cloudflare 5 daily "lose less in downtrends"` | Same, on daily candles (~2 years, several market regimes) |
 | `python paper_trade.py strategies` | List saved Strategy Lab strategies (`strategies delete <n>` removes one) |
+| `python paper_trade.py strategies run 1` | Check saved strategy #1 against live prices; it proposes a paper trade, you approve or decline |
+| `python paper_trade.py strategies run 1 ETH` | Same, on ETH instead of the coin the strategy was saved from |
+| `python paper_trade.py strategies status` | Live strategy runs: position, strategy P/L, and buy-and-hold since activation |
 | `python paper_trade.py value-history` | Summary of recorded portfolio-value snapshots |
 | `python paper_trade.py export` | Write `history.csv`, `report.csv`, and `portfolio.xlsx` (`export history` / `export report` / `export xlsx` for one) |
 | `python paper_trade.py reset` | Start over with fresh $10,000 (asks first; `--yes` skips; coin list kept) |
@@ -307,6 +310,57 @@ backend dropdown, rounds selector, an Hourly/Daily candles
 selector, and a Multi-coin check checkbox (on by default),
 streaming progress while it runs.
 
+
+### Running a saved strategy (approval-gated)
+
+A saved strategy can be checked against live prices — stage 1 is
+CLI-first; a GUI button is the next step, built together. If the
+strategy you want is not saved yet, save it from the lab first (for
+example the daily BTC board's rank 5, Dual SMA Trend, with
+`save-rank=5` on the lab command), then:
+
+```powershell
+python paper_trade.py strategies            # find its number
+python paper_trade.py strategies run 1      # check it now
+python paper_trade.py strategies status     # how runs are doing
+```
+
+`strategies run <number> [COIN]` fetches candles at the interval the
+strategy was saved with (hourly or daily) plus the live price, and
+reads its signal off the **last closed candle only** — the candle
+still forming is ignored, so a signal never fires and then un-fires.
+The same rule math as the backtester decides: entry needs ALL entry
+conditions, exit needs ANY exit condition, and while a position is
+open the stop-loss / take-profit / trailing stop are checked against
+the live price first. It prints the signal candle, a checklist of
+which conditions are met, and — for a buy or sell — the exact paper
+trade proposed (a buy spends the strategy's `position_pct` of your
+available cash; cash reserved by limit orders does not count).
+
+**Nothing trades without you.** The strategy proposes, you approve
+at the `Approve this paper trade? [y/N]` prompt, and only then does
+the paper trade execute. There is no background watcher and no
+silent auto-trading; checking again later is another `strategies
+run`. One catch that follows from closed-candle signals: a crossover
+entry (`crosses_above`) fires only on the candle where the cross
+happens, so declining it — or checking a day late on a daily
+strategy — can mean missing that one signal. State entries (for
+example SMA20 above SMA100) keep proposing while the state holds.
+
+Each run (strategy + coin) tracks its own position separately from
+coin you bought by hand: a strategy sell sells exactly the strategy's
+coin and never touches manual holdings, and its trades are tagged
+`[strategy:<name>]` in `history`. The first check stamps a benchmark
+price, and `strategies status` reports each run's position, money
+invested and returned, strategy P/L (dollars and percent on money
+invested), and the buy-and-hold comparison — the coin's own percent
+move since that benchmark, so you can see whether the strategy beat
+simply holding the coin over the same period. Deleting a strategy
+with an open position is refused until you exit it; `reset` clears
+runs along with everything else. Paper money only, as everywhere in
+this simulator — and no GUI restart is needed for any of this, since
+it is CLI-only for now.
+
 ## GUI
 
 Two GUIs, same features, same `portfolio.json` — use either, or both:
@@ -389,7 +443,8 @@ run with $10,000 cash and no holdings. Every buy and sell is recorded in
 its `history` list, including the fee; pending limit orders and price
 alerts live in its `orders` and `alerts` lists; value snapshots live
 in its `value_history` list; saved Strategy Lab strategies
-live in its `strategies` list; and your managed coin
+live in its `strategies` list and their live runs in its
+`strategy_runs` list; and your managed coin
 list lives in its `coins` table. Saves are atomic (written to a temp
 file, then swapped into place) and the previous good copy is kept as
 `portfolio.json.bak`; if `portfolio.json` is ever corrupted, the

@@ -3,6 +3,7 @@ import json
 import math
 import os
 import shutil
+import time
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
 
@@ -78,6 +79,7 @@ def normalize_portfolio(portfolio):
     portfolio.setdefault('alerts', [])
     portfolio.setdefault('value_history', [])
     portfolio.setdefault('strategies', [])
+    portfolio.setdefault('strategy_runs', [])
     portfolio.setdefault('cost', {})
     if not portfolio.get('coins'):
         portfolio['coins'] = default_coins_json()
@@ -1069,6 +1071,7 @@ def reset_portfolio(portfolio):
     portfolio.update({'cash': STARTING_CASH, 'holdings': {}, 'cost': {},
                       'history': [], 'orders': [], 'alerts': [],
                       'value_history': [], 'strategies': [],
+                      'strategy_runs': [],
                       'next_order_id': 1, 'next_alert_id': 1})
     if coins:
         portfolio['coins'] = coins
@@ -1979,14 +1982,18 @@ def backtest_command(portfolio, args):
 
 def parse_lab_args(args, coin_map):
     """Parse `lab [COIN] [backend] [rounds] [hourly|daily]
-    [multi|single] goal...`.
+    [multi|single] [save-rank=N] goal...`.
 
-    Returns (coin, backend, rounds, interval, multi, goal).
-    Coin/backend/rounds/interval/multi may appear in any order
-    before the goal; everything else is goal text. Interval
-    defaults to 'hourly' (~30 days of candles); 'daily' uses
-    ~2 years. Multi-coin validation defaults ON ('multi'); the
-    token 'single' turns it off.
+    Returns (coin, backend, rounds, interval, multi, save_rank,
+    goal). Coin/backend/rounds/interval/multi/save-rank may appear
+    in any order before the goal; everything else is goal text.
+    Interval defaults to 'hourly' (~30 days of candles); 'daily'
+    uses ~2 years. Multi-coin validation defaults ON ('multi');
+    the token 'single' turns it off. 'save-rank=N' saves
+    leaderboard rank N after the run instead of prompting about
+    the top strategy (the best generalizer is not always #1);
+    save_rank is None when the token is absent. A malformed
+    save-rank token raises ValueError.
     """
     import ai_strategy
     coin = default_coin(coin_map)
@@ -1994,6 +2001,7 @@ def parse_lab_args(args, coin_map):
     rounds = 3
     interval = 'hourly'
     multi = True
+    save_rank = None
     goal_words = []
     for arg in args:
         lowered = arg.lower()
@@ -2005,21 +2013,32 @@ def parse_lab_args(args, coin_map):
             interval = lowered
         elif not goal_words and lowered in ('multi', 'single'):
             multi = lowered == 'multi'
+        elif not goal_words and lowered.startswith('save-rank'):
+            match = re.fullmatch(r'save-rank=(\d+)', lowered)
+            if not match or int(match.group(1)) < 1:
+                raise ValueError(
+                    f"Bad token '{arg}' — use save-rank=N with N "
+                    f"the leaderboard rank to save, e.g. save-rank=5.")
+            save_rank = int(match.group(1))
         elif not goal_words and lowered.isdigit() and 1 <= int(lowered) <= 5:
             rounds = int(lowered)
         else:
             goal_words.append(arg)
     goal = ' '.join(goal_words).strip() or (
         'Beat buy-and-hold with lower drawdown')
-    return coin, backend, rounds, interval, multi, goal
+    return coin, backend, rounds, interval, multi, save_rank, goal
 
 
 def lab_command(portfolio, args):
     """AI Strategy Lab: AI proposes rule strategies, we backtest them."""
     import ai_strategy
     coin_map = get_coins(portfolio)
-    coin, backend, rounds, interval, multi, goal = parse_lab_args(
-        args, coin_map)
+    try:
+        coin, backend, rounds, interval, multi, save_rank, goal = \
+            parse_lab_args(args, coin_map)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
     try:
         candles = fetch_candles(
             coin,
@@ -2037,10 +2056,23 @@ def lab_command(portfolio, args):
     for line in ai_strategy.format_lab_result(result):
         print(line)
     if not result['leaderboard']:
+        if save_rank is not None:
+            print(f"\nNothing saved: no strategy #{save_rank} — "
+                  f"the leaderboard is empty.")
         return
-    top = result['leaderboard'][0]
-    top['coin'] = coin
-    top['interval'] = result.get('interval', 'hourly')
+    if save_rank is not None:
+        # save-rank=N: keep that rank, no prompt.
+        try:
+            entry = ai_strategy.leaderboard_entry(result, save_rank)
+        except ValueError as e:
+            print(f"\nNothing saved: {e}")
+            return
+        record = ai_strategy.save_strategy(portfolio, entry)
+        save_portfolio(portfolio)
+        print(f"\nSaved strategy #{save_rank} '{record['name']}'. "
+              f"See it with: python paper_trade.py strategies")
+        return
+    top = ai_strategy.leaderboard_entry(result, 1)
     answer = input(f"\nSave top strategy '{top['name']}' to your "
                    f"portfolio? [y/N] ")
     if answer.strip().lower() in ('y', 'yes'):
@@ -2050,10 +2082,186 @@ def lab_command(portfolio, args):
               f"python paper_trade.py strategies")
 
 
-def strategies_command(portfolio, args):
-    """List or delete saved Strategy Lab strategies."""
+def _print_strategy_signal(record, run, coin, interval, price, signal):
+    """Header + signal readout shared by the run command."""
+    print(f"Strategy '{record['name']}' on {coin} "
+          f"({interval} candles)")
+    if record.get('description'):
+        print(f"  {record['description']}")
+    if signal['signal_time'] is not None:
+        when = datetime.fromtimestamp(
+            signal['signal_time']).strftime('%Y-%m-%d %H:%M')
+        print(f"  Last closed candle: {when} "
+              f"(close {format_price(signal['signal_close'])})")
+    else:
+        print("  Last closed candle: none yet")
+    print(f"  Current price: {format_price(price)}")
+    if (run.get('position_amount') or 0) > 0:
+        print(f"  Position: holding "
+              f"{run['position_amount']:.8f} {coin} "
+              f"(entry {format_price(run['entry_price'])})")
+    else:
+        print("  Position: flat (no open strategy position)")
+    print(f"  Signal: {signal['action'].upper()} — "
+          f"{signal['reason']}")
+    for label, conditions in (('Entry (ALL must hold)',
+                               signal['entry_conditions']),
+                              ('Exit (ANY sells)',
+                               signal['exit_conditions'])):
+        for condition in conditions:
+            mark = '✓' if condition['met'] else '✗'
+            print(f"    {label}: {mark} "
+                  f"{condition['description']}")
+
+
+def strategies_run_command(portfolio, args):
+    """`strategies run <number> [COIN]`: check a saved strategy
+    against live prices and, only with approval, paper-trade it.
+
+    Approval-gated by design: the strategy proposes, the user
+    disposes. A hold (or a declined proposal) still saves the run's
+    activation/peak state, so the benchmark and trailing-stop peak
+    survive between checks. Nothing here runs in the background."""
     import ai_strategy
-    if args and args[0].lower() in ('delete', 'remove') and len(args) == 2:
+    if len(args) not in (2, 3):
+        print("Usage: python paper_trade.py strategies run "
+              "<number> [COIN]")
+        print("See saved strategies with: "
+              "python paper_trade.py strategies")
+        return
+    try:
+        record = ai_strategy.get_saved_strategy(portfolio, args[1])
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+    coin_map = get_coins(portfolio)
+    coin = (args[2].upper() if len(args) == 3
+            else str(record.get('coin')
+                     or default_coin(coin_map)).upper())
+    if coin not in coin_map:
+        print(f"Error: unknown coin '{coin}'. "
+              f"Coins: {', '.join(coin_map)}")
+        return
+    try:
+        interval = ai_strategy.normalize_interval(
+            record.get('interval') or 'hourly')
+        candles = fetch_candles(
+            coin,
+            interval=ai_strategy.INTERVALS[interval]
+            ['kraken_minutes'],
+            coin_map=coin_map)
+        price = fetch_price(coin, coin_map)
+    except (requests.exceptions.RequestException, KrakenError,
+            ai_strategy.LabError) as e:
+        print(f"Error: {e}")
+        return
+    run = ai_strategy.activate_strategy(portfolio, record, coin,
+                                        price)
+    try:
+        signal = ai_strategy.evaluate_strategy(
+            record, run, candles, current_price=price,
+            now=time.time())
+    except ValueError as e:
+        save_portfolio(portfolio)
+        print(f"Error: {e}")
+        return
+    _print_strategy_signal(record, run, coin, interval, price,
+                           signal)
+    if signal['action'] == 'hold':
+        save_portfolio(portfolio)
+        print("  No trade proposed. Run state saved; check again "
+              "after the next candle closes.")
+        print("  " + ai_strategy.strategy_status(
+            run, price)['summary'])
+        return
+    strategy = record.get('strategy') or record
+    if signal['action'] == 'buy':
+        dollars = round(portfolio['cash']
+                        * strategy.get('position_pct', 100) / 100, 2)
+        if dollars <= 0:
+            save_portfolio(portfolio)
+            print(f"  Buy signal, but no available cash to spend "
+                  f"(cash ${portfolio['cash']:,.2f}; cash reserved "
+                  f"by limit orders does not count). No trade made.")
+            return
+        amount = (dollars - dollars * FEE_RATE) / price
+        print(f"  Proposed paper trade: BUY ${dollars:,.2f} of "
+              f"{coin} (~{amount:.8f} {coin} after the 0.26% fee) "
+              f"at {format_price(price)} — "
+              f"{strategy.get('position_pct', 100):g}% of your "
+              f"${portfolio['cash']:,.2f} available cash.")
+    else:
+        amount = run['position_amount']
+        dollars = amount * price
+        print(f"  Proposed paper trade: SELL the strategy position "
+              f"of {amount:.8f} {coin} (~${dollars:,.2f} before "
+              f"the 0.26% fee) at {format_price(price)}. Coin you "
+              f"bought by hand is not touched.")
+    answer = input("Approve this paper trade? [y/N] ")
+    if answer.strip().lower() not in ('y', 'yes'):
+        save_portfolio(portfolio)
+        print("  Not approved — no trade made. (A crossover signal "
+              "fires only on the candle where the cross happens, "
+              "so declining can mean missing that one signal.)")
+        return
+    try:
+        trade = ai_strategy.execute_strategy_signal(
+            portfolio, record, run, coin, signal, price)
+    except ValueError as e:
+        save_portfolio(portfolio)
+        print(f"Error: {e}")
+        return
+    save_portfolio(portfolio)
+    print(f"  Done: {trade['action'].upper()} "
+          f"{trade['amount']:.8f} {coin} for "
+          f"${trade['dollars']:,.2f} at "
+          f"{format_price(trade['price'])} (fee "
+          f"${trade['fee']:,.2f}), tagged "
+          f"[{trade['source']}] in history.")
+    print("  " + ai_strategy.strategy_status(run, price)['summary'])
+
+
+def strategies_status_command(portfolio):
+    """`strategies status`: every live run vs buy-and-hold."""
+    import ai_strategy
+    runs = portfolio.setdefault('strategy_runs', [])
+    if not runs:
+        print("No strategy runs yet. Start one with: "
+              "python paper_trade.py strategies run <number> "
+              "[COIN] (saved strategies: "
+              "python paper_trade.py strategies)")
+        return
+    coin_map = get_coins(portfolio)
+    coins = sorted({run.get('coin') for run in runs
+                    if run.get('coin') in coin_map})
+    prices = {}
+    if coins:
+        try:
+            prices = fetch_prices(coins, coin_map)
+        except (requests.exceptions.RequestException, KrakenError):
+            # Show what we can: retry coin by coin so one bad pair
+            # does not blank every run's status.
+            for coin in coins:
+                try:
+                    prices[coin] = fetch_price(coin, coin_map)
+                except (requests.exceptions.RequestException,
+                        KrakenError):
+                    pass
+            if len(prices) < len(coins):
+                print("Warning: could not fetch every current "
+                      "price; runs without one show no P/L.")
+    print(f"Strategy runs ({len(runs)}):")
+    for run in runs:
+        status = ai_strategy.strategy_status(
+            run, prices.get(run.get('coin')))
+        print(f"  {status['summary']}")
+
+
+def strategies_command(portfolio, args):
+    """List/delete saved strategies; run/status for live runs."""
+    import ai_strategy
+    if args and args[0].lower() in ('delete', 'remove') \
+            and len(args) == 2:
         try:
             record = ai_strategy.delete_strategy(portfolio, args[1])
         except ValueError as e:
@@ -2061,6 +2269,16 @@ def strategies_command(portfolio, args):
             return
         save_portfolio(portfolio)
         print(f"Deleted saved strategy '{record['name']}'.")
+        return
+    if args and args[0].lower() == 'run':
+        strategies_run_command(portfolio, args)
+        return
+    if args and args[0].lower() == 'status' and len(args) == 1:
+        strategies_status_command(portfolio)
+        return
+    if args:
+        print("Usage: python paper_trade.py strategies "
+              "[run <number> [COIN] | status | delete <number>]")
         return
     saved = ai_strategy.list_strategies(portfolio)
     if not saved:
@@ -2083,17 +2301,18 @@ def strategies_command(portfolio, args):
                          f"{record['out_of_sample_pct']:+.2f}%")
         if record.get('overfit'):
             stats.append("⚠ overfit?")
-        multi = record.get('multi_coin')
-        if multi:
-            stats.append(
-                f"multi-coin median "
-                f"{multi['median_return_pct']:+.1f}%, beat B&H "
-                f"{multi['beat_buy_hold']}/{multi['total']}")
+        multi_text = ai_strategy.format_multi_summary_short(
+            record.get('multi_coin'))
+        if multi_text:
+            stats.append(multi_text)
         suffix = f"  ({', '.join(stats)})" if stats else ""
         print(f"  {i}. {record['name']}{suffix}")
         print(f"     {record.get('description', '')}")
+    print("Run one (approval-gated paper trade) with: "
+          "python paper_trade.py strategies run <number> [COIN]")
+    print("Live runs and P/L vs buy-and-hold: "
+          "python paper_trade.py strategies status")
     print("Delete with: python paper_trade.py strategies delete <number>")
-
 
 def main():
     portfolio = load_portfolio()
@@ -2188,8 +2407,10 @@ def main():
               "value-history | backtest [COIN] [fast_hours] [slow_hours] | "
               "backtest rsi [COIN] | backtest sweep [COIN] | "
               "lab [COIN] [ollama|cloudflare|exaone|gemini] [rounds] "
-              "[hourly|daily] [multi|single] <goal...> | "
-              "strategies [delete <number>]]")
+              "[hourly|daily] [multi|single] [save-rank=N] "
+              "<goal...> | "
+              "strategies [run <number> [COIN] | status | "
+              "delete <number>]]")
         print(f"Coins: {', '.join(get_coins(portfolio))}")
 
 

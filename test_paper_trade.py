@@ -1374,12 +1374,14 @@ class TestSavedStrategies(unittest.TestCase):
 class TestLabCliParsing(unittest.TestCase):
     def test_parse_lab_args_flexible(self):
         coin_map = pt.get_coins(fresh_portfolio())
-        coin, backend, rounds, interval, multi, goal = pt.parse_lab_args(
+        coin, backend, rounds, interval, multi, save_rank, goal = \
+            pt.parse_lab_args(
             ['ETH', 'cloudflare', '2', 'beat', 'the', 'market'], coin_map)
         self.assertEqual((coin, backend, rounds, interval),
                          ('ETH', 'cloudflare', 2, 'hourly'))
         self.assertEqual(goal, 'beat the market')
-        coin, backend, rounds, interval, multi, goal = pt.parse_lab_args(
+        coin, backend, rounds, interval, multi, save_rank, goal = \
+            pt.parse_lab_args(
             [], coin_map)
         self.assertEqual((backend, rounds, interval),
                          ('ollama', 3, 'hourly'))
@@ -1388,7 +1390,8 @@ class TestLabCliParsing(unittest.TestCase):
 
     def test_parse_lab_args_daily_interval(self):
         coin_map = pt.get_coins(fresh_portfolio())
-        coin, backend, rounds, interval, multi, goal = pt.parse_lab_args(
+        coin, backend, rounds, interval, multi, save_rank, goal = \
+            pt.parse_lab_args(
             ['BTC', 'cloudflare', '5', 'daily', 'lose', 'less'],
             coin_map)
         self.assertEqual((coin, backend, rounds, interval),
@@ -1396,10 +1399,10 @@ class TestLabCliParsing(unittest.TestCase):
         self.assertEqual(goal, 'lose less')
         # Interval token works in any pre-goal position; explicit
         # hourly too. 'daily' inside the goal text stays goal text.
-        _, _, _, interval, _, goal = pt.parse_lab_args(
+        _, _, _, interval, _, _, goal = pt.parse_lab_args(
             ['daily', 'ETH', 'goal', 'words'], coin_map)
         self.assertEqual(interval, 'daily')
-        _, _, _, interval, _, goal = pt.parse_lab_args(
+        _, _, _, interval, _, _, goal = pt.parse_lab_args(
             ['ETH', 'hourly', 'check', 'daily', 'trend'], coin_map)
         self.assertEqual(interval, 'hourly')
         self.assertEqual(goal, 'check daily trend')
@@ -1718,11 +1721,11 @@ class TestLabMultiCoin(unittest.TestCase):
 
     def test_cli_multi_single_tokens(self):
         coin_map = pt.get_coins(fresh_portfolio())
-        _, _, _, _, multi, goal = pt.parse_lab_args(
+        _, _, _, _, multi, _, goal = pt.parse_lab_args(
             ['BTC', 'daily', 'single', 'lose', 'less'], coin_map)
         self.assertFalse(multi)
         self.assertEqual(goal, 'lose less')
-        _, _, _, _, multi, goal = pt.parse_lab_args(
+        _, _, _, _, multi, _, goal = pt.parse_lab_args(
             ['multi', 'BTC', 'check', 'single', 'coin'], coin_map)
         self.assertTrue(multi)
         # 'single' inside goal text stays goal text.
@@ -1869,3 +1872,512 @@ class TestLabTopup(unittest.TestCase):
             self.assertIn('causing churn', schema)
             self.assertIn('prefer crosses for slow trend', schema)
             self.assertIn('avoid tight stops', schema)
+
+
+class TestLabSaveRankAndFlagFixes(unittest.TestCase):
+    """Save any rank; overfit flag vs buy-and-hold; AND-cross
+    prompt warning; multi-coin summary over traded coins only."""
+
+    def test_overfit_flag_against_buy_hold(self):
+        # James's Trend Rider Revised (BTC daily): +9.18% in,
+        # -5.60% out vs buy-and-hold -36.05% — goal met, no flag.
+        self.assertIsNone(ai.overfit_reason(
+            {'return_pct': 9.18, 'max_drawdown_pct': 3.0},
+            {'return_pct': -5.60, 'max_drawdown_pct': 5.6,
+             'buy_hold_pct': -36.05}))
+        # Positive in, negative out AND worse than buy-and-hold:
+        # flagged, in a falling market too.
+        self.assertIn('trailed buy-and-hold', ai.overfit_reason(
+            {'return_pct': 9.18, 'max_drawdown_pct': 3.0},
+            {'return_pct': -40.0, 'max_drawdown_pct': 5.6,
+             'buy_hold_pct': -36.05}))
+        # Positive in, small loss out while buy-and-hold rose:
+        # still flagged (worse than min(0, buy-and-hold)).
+        self.assertIn('lost money', ai.overfit_reason(
+            {'return_pct': 5.0, 'max_drawdown_pct': 2.0},
+            {'return_pct': -1.0, 'max_drawdown_pct': 3.0,
+             'buy_hold_pct': 8.78}))
+        # Drawdown blowup still flags even when it beat a
+        # cratering buy-and-hold.
+        self.assertIn('drawdown blew up', ai.overfit_reason(
+            {'return_pct': 9.18, 'max_drawdown_pct': 3.0},
+            {'return_pct': -5.60, 'max_drawdown_pct': 20.0,
+             'buy_hold_pct': -36.05}))
+
+    def test_prompt_and_cross_warning_both_intervals(self):
+        for interval in ('hourly', 'daily'):
+            schema = ai._rule_schema(interval)
+            self.assertIn('Never AND two crosses_* entry '
+                          'conditions', schema)
+            self.assertIn('exact same candle', schema)
+            self.assertIn('ONE cross as the trigger', schema)
+
+    def test_multi_summary_traded_only(self):
+        # James's Slow EMA Rider shape: 2 traded coins, 3 that
+        # never traded at 0.00% in a crash. The idle coins must
+        # not flatter the median or count as beat-B&H wins.
+        results = [
+            {'coin': 'BTC', 'return_pct': -4.26,
+             'buy_hold_pct': -36.06, 'max_drawdown_pct': 1.0, 'trade_count': 2},
+            {'coin': 'SOL', 'return_pct': -4.62,
+             'buy_hold_pct': -28.86, 'max_drawdown_pct': 1.0, 'trade_count': 2},
+            {'coin': 'ADA', 'return_pct': 0.0,
+             'buy_hold_pct': -47.02, 'max_drawdown_pct': 1.0, 'trade_count': 0},
+            {'coin': 'XRP', 'return_pct': 0.0,
+             'buy_hold_pct': -40.46, 'max_drawdown_pct': 1.0, 'trade_count': 0},
+            {'coin': 'DOGE', 'return_pct': 0.0,
+             'buy_hold_pct': -51.75, 'max_drawdown_pct': 1.0, 'trade_count': 0},
+        ]
+        summary = ai.multi_coin_summary(results)
+        self.assertEqual((summary['traded'], summary['total']),
+                         (2, 5))
+        self.assertAlmostEqual(summary['median_return_pct'], -4.44)
+        self.assertEqual(summary['worst_coin'], 'SOL')
+        self.assertEqual(summary['beat_buy_hold'], 2)
+        self.assertEqual(summary['positive'], 0)
+        lines = ai.format_multi_coin(
+            {'results': results, 'skipped': [], 'summary': summary})
+        self.assertIn('median -4.4%', lines[0])
+        self.assertIn('beat B&H 2/2', lines[0])
+        self.assertIn('traded 2/5', lines[0])
+        self.assertEqual(len(lines), 6)  # per-coin lines kept
+        self.assertIn('traded 2/5',
+                      ai.format_multi_summary_short(summary))
+
+    def test_multi_summary_never_traded_anywhere(self):
+        results = [
+            {'coin': 'ETH', 'return_pct': 0.0,
+             'buy_hold_pct': -25.45, 'max_drawdown_pct': 1.0, 'trade_count': 0},
+            {'coin': 'SOL', 'return_pct': 0.0,
+             'buy_hold_pct': -28.85, 'max_drawdown_pct': 1.0, 'trade_count': 0},
+        ]
+        summary = ai.multi_coin_summary(results)
+        self.assertIsNone(summary['median_return_pct'])
+        self.assertEqual((summary['traded'], summary['total']),
+                         (0, 2))
+        lines = ai.format_multi_coin(
+            {'results': results, 'skipped': [], 'summary': summary})
+        self.assertIn('never traded on any checked coin', lines[0])
+        self.assertIn('traded 0/2', lines[0])
+        self.assertIn('never traded',
+                      ai.format_multi_summary_short(summary))
+        # Saved record stays JSON-safe with a None median, and the
+        # saved-strategies listing renders it.
+        portfolio = fresh_portfolio()
+        record = ai.save_strategy(portfolio, {
+            'strategy': GOOD_STRATEGY, 'coin': 'BTC',
+            'multi_coin': {'summary': summary}})
+        json.dumps(portfolio)
+        self.assertIsNone(record['multi_coin']['median_return_pct'])
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            pt.strategies_command(portfolio, [])
+        self.assertIn('multi-coin never traded (traded 0/2)',
+                      out.getvalue())
+
+    def test_multi_summary_legacy_without_trade_count(self):
+        # Results/summaries predating trade_count count as traded;
+        # a legacy saved summary (no 'traded') still renders.
+        summary = ai.multi_coin_summary([
+            {'coin': 'ETH', 'return_pct': 10.0,
+             'buy_hold_pct': 5.0}])
+        self.assertEqual((summary['traded'], summary['total']),
+                         (1, 1))
+        legacy = {'median_return_pct': 1.5, 'beat_buy_hold': 3,
+                  'total': 5}
+        self.assertEqual(ai.format_multi_summary_short(legacy),
+                         'multi-coin median +1.5%, beat B&H 3/5')
+        self.assertIsNone(ai.format_multi_summary_short(None))
+
+    def _result(self):
+        board = []
+        for name in ('First', 'Second', 'Dual SMA Crossover'):
+            board.append({'name': name, 'strategy': dict(
+                GOOD_STRATEGY, name=name)})
+        return {'coin': 'BTC', 'interval': 'daily',
+                'leaderboard': board}
+
+    def test_leaderboard_entry_any_rank(self):
+        result = self._result()
+        entry = ai.leaderboard_entry(result, 3)
+        self.assertEqual(entry['name'], 'Dual SMA Crossover')
+        self.assertEqual((entry['coin'], entry['interval']),
+                         ('BTC', 'daily'))
+        # Copy: stamping must not mutate the board entry.
+        self.assertNotIn('coin', result['leaderboard'][2])
+        portfolio = fresh_portfolio()
+        record = ai.save_strategy(portfolio, entry)
+        self.assertEqual(record['name'], 'Dual SMA Crossover')
+        for bad in (0, 4, -1):
+            with self.assertRaises(ValueError) as ctx:
+                ai.leaderboard_entry(result, bad)
+            self.assertIn('leaderboard has 3 strategies',
+                          str(ctx.exception))
+
+    def test_parse_lab_args_save_rank(self):
+        coin_map = pt.get_coins(fresh_portfolio())
+        *_, save_rank, goal = pt.parse_lab_args(
+            ['BTC', 'cloudflare', '5', 'daily', 'save-rank=5',
+             'lose', 'less'], coin_map)
+        self.assertEqual(save_rank, 5)
+        self.assertEqual(goal, 'lose less')
+        # Token works in any pre-goal position; absent -> None.
+        *_, save_rank, goal = pt.parse_lab_args(
+            ['save-rank=2', 'ETH', 'goal'], coin_map)
+        self.assertEqual((save_rank, goal), (2, 'goal'))
+        *_, save_rank, _ = pt.parse_lab_args(['ETH', 'goal'],
+                                             coin_map)
+        self.assertIsNone(save_rank)
+        # Inside goal text it stays goal text.
+        *_, save_rank, goal = pt.parse_lab_args(
+            ['ETH', 'check', 'save-rank=5', 'please'], coin_map)
+        self.assertIsNone(save_rank)
+        self.assertEqual(goal, 'check save-rank=5 please')
+        # Malformed tokens are an error, not silent goal text.
+        for bad in ('save-rank=0', 'save-rank=abc', 'save-rank',
+                    'save-rank='):
+            with self.assertRaises(ValueError):
+                pt.parse_lab_args(['BTC', bad, 'goal'], coin_map)
+
+
+class TestLiveStrategyRuns(unittest.TestCase):
+    """Stage 1 live execution: approval-gated, closed-candle signals,
+    strategy position tracked apart from manual holdings."""
+
+    def _portfolio_and_record(self, strategy=None, coin='BTC',
+                              interval='hourly'):
+        portfolio = fresh_portfolio()
+        record = ai.save_strategy(portfolio, {
+            'strategy': strategy or {
+                'name': 'Trend follower',
+                'entry': [{'indicator': 'price', 'op': '>',
+                           'value': 105}],
+                'exit': [{'indicator': 'price', 'op': '<',
+                          'value': 95}],
+                'position_pct': 50},
+            'coin': coin, 'interval': interval})
+        return portfolio, record
+
+    def _timed_candles(self, closes, start=1700000000, step=3600):
+        candles = make_candles(closes)
+        for i, candle in enumerate(candles):
+            candle['time'] = start + i * step
+        return candles
+
+    def test_incomplete_last_candle_ignored(self):
+        portfolio, record = self._portfolio_and_record()
+        run = ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        # The forming candle at 110 would flip entry on; it must be
+        # ignored until it closes.
+        candles = self._timed_candles([100.0, 100.0, 110.0])
+        forming_now = candles[-1]['time'] + 1800
+        signal = ai.evaluate_strategy(record, run, candles,
+                                      current_price=110.0,
+                                      now=forming_now)
+        self.assertEqual(signal['action'], 'hold')
+        self.assertEqual(signal['closed_candles'], 2)
+        self.assertEqual(signal['signal_time'], candles[1]['time'])
+        self.assertFalse(signal['entry_met'])
+        # Once it closes, the same candle does signal.
+        closed_now = candles[-1]['time'] + 3600
+        signal = ai.evaluate_strategy(record, run, candles,
+                                      current_price=110.0,
+                                      now=closed_now)
+        self.assertEqual(signal['action'], 'buy')
+
+    def test_state_entry_buy_and_reactivation_keeps_benchmark(self):
+        portfolio, record = self._portfolio_and_record()
+        run = ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        again = ai.activate_strategy(portfolio, record, 'BTC', 120.0)
+        self.assertIs(again, run)
+        self.assertEqual(run['benchmark_price'], 100.0)
+        self.assertEqual(len(portfolio['strategy_runs']), 1)
+        signal = ai.evaluate_strategy(
+            record, run, self._timed_candles([100.0, 110.0]),
+            current_price=110.0)
+        self.assertEqual(signal['action'], 'buy')
+        self.assertIn('price above 105', signal['reason'])
+        self.assertTrue(signal['entry_conditions'][0]['met'])
+
+    def test_flat_exit_signal_is_hold(self):
+        portfolio, record = self._portfolio_and_record()
+        run = ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        signal = ai.evaluate_strategy(
+            record, run, self._timed_candles([100.0, 90.0]),
+            current_price=90.0)
+        self.assertEqual(signal['action'], 'hold')
+        self.assertTrue(signal['exit_met'])
+        self.assertIn('nothing to sell', signal['reason'])
+
+    def test_in_position_exit_signal_sells(self):
+        portfolio, record = self._portfolio_and_record()
+        run = ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        run.update(position_amount=2.0, entry_price=100.0,
+                   peak_price=100.0)
+        signal = ai.evaluate_strategy(
+            record, run, self._timed_candles([100.0, 90.0]),
+            current_price=90.0)
+        self.assertEqual(signal['action'], 'sell')
+        self.assertIn('Exit rule met', signal['reason'])
+        self.assertIsNone(signal['protective'])
+
+    def test_protective_stop_beats_exit_rule_and_peak_updates(self):
+        strategy = {
+            'name': 'Guarded trend',
+            'entry': [{'indicator': 'price', 'op': '>', 'value': 105}],
+            'exit': [{'indicator': 'price', 'op': '<', 'value': 50}],
+            'stop_loss_pct': 10, 'trailing_stop_pct': 8,
+            'position_pct': 50}
+        portfolio, record = self._portfolio_and_record(strategy)
+        run = ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        run.update(position_amount=1.0, entry_price=100.0,
+                   peak_price=100.0)
+        # Closed candle says hold (120, exit nowhere near), but the
+        # live price is through the 10% stop: protective wins.
+        signal = ai.evaluate_strategy(
+            record, run, self._timed_candles([110.0, 120.0]),
+            current_price=89.0)
+        self.assertEqual(signal['action'], 'sell')
+        self.assertEqual(signal['protective'], 'stop-loss')
+        self.assertIn('Stop-loss 10% hit', signal['reason'])
+        # Peak folds up on a check, then trailing stop uses it.
+        run.update(peak_price=100.0)
+        signal = ai.evaluate_strategy(
+            record, run, self._timed_candles([110.0, 120.0]),
+            current_price=130.0)
+        self.assertEqual(signal['action'], 'hold')
+        self.assertEqual(run['peak_price'], 130.0)
+        signal = ai.evaluate_strategy(
+            record, run, self._timed_candles([110.0, 120.0]),
+            current_price=119.0)  # below 130 * 0.92 = 119.6
+        self.assertEqual(signal['action'], 'sell')
+        self.assertEqual(signal['protective'], 'trailing stop')
+
+    def test_execute_buy_tags_history_and_blocks_double_buy(self):
+        portfolio, record = self._portfolio_and_record()
+        run = ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        signal = ai.evaluate_strategy(
+            record, run, self._timed_candles([100.0, 110.0]),
+            current_price=110.0)
+        trade = ai.execute_strategy_signal(
+            portfolio, record, run, 'BTC', signal, 110.0)
+        # 50% of $10,000 available cash.
+        self.assertEqual(trade['dollars'], 5000.0)
+        self.assertEqual(portfolio['cash'], 5000.0)
+        self.assertEqual(portfolio['history'][-1]['source'],
+                         'strategy:Trend follower')
+        self.assertAlmostEqual(run['position_amount'],
+                               trade['amount'])
+        self.assertEqual((run['entry_price'], run['peak_price']),
+                         (110.0, 110.0))
+        self.assertEqual(run['invested_total'], 5000.0)
+        self.assertEqual(run['trades'], 1)
+        # Entry rule still met, but in position: hold, and a direct
+        # second execute is refused too.
+        signal = ai.evaluate_strategy(
+            record, run, self._timed_candles([110.0, 115.0]),
+            current_price=115.0)
+        self.assertEqual(signal['action'], 'hold')
+        self.assertIn('no double-buy', signal['reason'])
+        with self.assertRaises(ValueError):
+            ai.execute_strategy_signal(
+                portfolio, record, run, 'BTC',
+                {'action': 'buy'}, 115.0)
+        with self.assertRaises(ValueError):
+            ai.execute_strategy_signal(
+                portfolio, record, run, 'BTC',
+                {'action': 'hold'}, 115.0)
+
+    def test_execute_sell_leaves_manual_holdings_untouched(self):
+        portfolio, record = self._portfolio_and_record()
+        # Coin bought by hand first: 2 BTC sitting in holdings.
+        portfolio['holdings']['BTC'] = 2.0
+        run = ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        ai.execute_strategy_signal(
+            portfolio, record, run, 'BTC', {'action': 'buy'}, 100.0)
+        strategy_amount = run['position_amount']
+        self.assertAlmostEqual(portfolio['holdings']['BTC'],
+                               2.0 + strategy_amount)
+        cash_before = portfolio['cash']
+        trade = ai.execute_strategy_signal(
+            portfolio, record, run, 'BTC', {'action': 'sell'}, 120.0)
+        self.assertAlmostEqual(portfolio['holdings']['BTC'], 2.0)
+        self.assertEqual(portfolio['history'][-1]['source'],
+                         'strategy:Trend follower')
+        self.assertEqual(portfolio['history'][-1]['type'], 'sell')
+        self.assertAlmostEqual(
+            run['returned_total'],
+            trade['dollars'] - trade['fee'])
+        self.assertAlmostEqual(
+            portfolio['cash'],
+            cash_before + trade['dollars'] - trade['fee'])
+        self.assertEqual(run['position_amount'], 0.0)
+        self.assertIsNone(run['entry_price'])
+        self.assertIsNone(run['peak_price'])
+        self.assertEqual(run['trades'], 2)
+
+    def test_execute_sell_refused_when_manual_sale_ate_position(self):
+        portfolio, record = self._portfolio_and_record()
+        run = ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        run.update(position_amount=1.0, entry_price=100.0,
+                   peak_price=100.0)
+        portfolio['holdings']['BTC'] = 0.5  # manual sale ate half
+        cash_before = portfolio['cash']
+        with self.assertRaises(ValueError) as ctx:
+            ai.execute_strategy_signal(
+                portfolio, record, run, 'BTC',
+                {'action': 'sell'}, 90.0)
+        self.assertIn('manual sale', str(ctx.exception))
+        # No partial change anywhere.
+        self.assertEqual(portfolio['holdings']['BTC'], 0.5)
+        self.assertEqual(portfolio['cash'], cash_before)
+        self.assertEqual(portfolio['history'], [])
+        self.assertEqual(run['position_amount'], 1.0)
+
+    def test_status_pnl_vs_buy_and_hold_math(self):
+        run = {'name': 'Trend follower', 'coin': 'BTC',
+               'started_at': '2026-12-25 09:00:00',
+               'benchmark_price': 100.0, 'position_amount': 5.0,
+               'entry_price': 180.0, 'peak_price': 220.0,
+               'invested_total': 1000.0, 'returned_total': 200.0,
+               'trades': 3}
+        status = ai.strategy_status(run, 220.0)
+        self.assertEqual(status['position_value'], 1100.0)
+        # 200 returned + 1100 open - 1000 invested = +300 = +30%.
+        self.assertEqual(status['pnl_dollars'], 300.0)
+        self.assertEqual(status['pnl_pct'], 30.0)
+        # Coin itself doubled-plus since activation: 100 -> 220.
+        self.assertAlmostEqual(status['buy_hold_pct'], 120.0)
+        self.assertIn('strategy P/L $+300.00 (+30.00%',
+                      status['summary'])
+        self.assertIn('buy-and-hold BTC since activation +120.00%',
+                      status['summary'])
+        # No price (fetch failed): say so, never guess.
+        status = ai.strategy_status(run, None)
+        self.assertIsNone(status['pnl_dollars'])
+        self.assertIn('unavailable', status['summary'])
+
+    def test_delete_blocked_with_open_position(self):
+        portfolio, record = self._portfolio_and_record()
+        run = ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        run['position_amount'] = 0.25
+        with self.assertRaises(ValueError) as ctx:
+            ai.delete_strategy(portfolio, 1)
+        self.assertIn('open strategy position', str(ctx.exception))
+        self.assertEqual(len(ai.list_strategies(portfolio)), 1)
+        run['position_amount'] = 0.0
+        deleted = ai.delete_strategy(portfolio, 'Trend follower')
+        self.assertEqual(deleted['name'], 'Trend follower')
+        # The flat run's P/L record survives deletion.
+        self.assertEqual(len(portfolio['strategy_runs']), 1)
+
+    def test_reset_clears_runs_and_old_files_normalize(self):
+        old = pt.normalize_portfolio({'cash': 10000, 'holdings': {}})
+        self.assertEqual(old['strategy_runs'], [])
+        portfolio, record = self._portfolio_and_record()
+        ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        pt.reset_portfolio(portfolio)
+        self.assertEqual(portfolio['strategy_runs'], [])
+        self.assertEqual(portfolio['strategies'], [])
+
+    def test_insufficient_candles_hold_with_reason(self):
+        strategy = {
+            'name': 'Slow SMA',
+            'entry': [{'indicator': 'sma', 'window': 20,
+                       'op': 'crosses_above',
+                       'compare_indicator': 'sma',
+                       'compare_window': 50}],
+            'exit': [{'indicator': 'price', 'op': '<', 'value': 50}],
+            'position_pct': 50}
+        portfolio, record = self._portfolio_and_record(
+            strategy, interval='daily')
+        run = ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        signal = ai.evaluate_strategy(
+            record, run, make_candles([100.0, 101.0, 102.0]),
+            current_price=102.0)
+        self.assertEqual(signal['action'], 'hold')
+        self.assertIn('Not enough closed candles',
+                      signal['reason'])
+        # No closed candle at all (now before the first close).
+        candles = self._timed_candles([100.0], step=86400)
+        signal = ai.evaluate_strategy(
+            record, run, candles, current_price=100.0,
+            now=candles[0]['time'] + 3600)
+        self.assertEqual(signal['action'], 'hold')
+        self.assertIn('No closed candle yet', signal['reason'])
+
+    def test_get_saved_strategy_by_index_and_name(self):
+        portfolio, record = self._portfolio_and_record()
+        self.assertIs(ai.get_saved_strategy(portfolio, 1), record)
+        self.assertIs(ai.get_saved_strategy(portfolio, '1'), record)
+        self.assertIs(
+            ai.get_saved_strategy(portfolio, 'Trend follower'),
+            record)
+        for bad in (0, 2, 'nope'):
+            with self.assertRaises(ValueError):
+                ai.get_saved_strategy(portfolio, bad)
+
+    def test_cli_run_is_approval_gated_and_status_lists_runs(self):
+        import io
+        import time
+        from contextlib import redirect_stdout
+        portfolio, record = self._portfolio_and_record()
+        now = int(time.time())
+        candles = self._timed_candles(
+            [100.0, 100.0, 110.0], start=now - 3 * 3600 - 60)
+        out = io.StringIO()
+        with patch.object(pt, 'fetch_candles',
+                          return_value=candles), \
+                patch.object(pt, 'fetch_price',
+                             return_value=110.0), \
+                patch.object(pt, 'save_portfolio') as save, \
+                patch('builtins.input', return_value='n'), \
+                redirect_stdout(out):
+            pt.strategies_command(portfolio, ['run', '1'])
+        text = out.getvalue()
+        self.assertIn('Signal: BUY', text)
+        self.assertIn('Proposed paper trade: BUY $5,000.00', text)
+        self.assertIn('Not approved', text)
+        self.assertEqual(portfolio['history'], [])
+        self.assertEqual(len(portfolio['strategy_runs']), 1)
+        save.assert_called()  # activation state still saved
+        # Approving executes exactly once, tagged in history.
+        out = io.StringIO()
+        with patch.object(pt, 'fetch_candles',
+                          return_value=candles), \
+                patch.object(pt, 'fetch_price',
+                             return_value=110.0), \
+                patch.object(pt, 'save_portfolio'), \
+                patch('builtins.input', return_value='y'), \
+                redirect_stdout(out):
+            pt.strategies_command(portfolio, ['run', '1', 'BTC'])
+        self.assertIn('Done: BUY', out.getvalue())
+        self.assertEqual(len(portfolio['history']), 1)
+        self.assertEqual(portfolio['history'][0]['source'],
+                         'strategy:Trend follower')
+        # Status lists the run with P/L vs buy-and-hold.
+        out = io.StringIO()
+        with patch.object(pt, 'fetch_prices',
+                          return_value={'BTC': 121.0}), \
+                redirect_stdout(out):
+            pt.strategies_command(portfolio, ['status'])
+        text = out.getvalue()
+        self.assertIn('Strategy runs (1):', text)
+        self.assertIn('buy-and-hold BTC since activation +10.00%',
+                      text)
+        # Fetch failure: status still prints, P/L marked missing.
+        out = io.StringIO()
+        boom = pt.requests.exceptions.RequestException('down')
+        with patch.object(pt, 'fetch_prices', side_effect=boom), \
+                patch.object(pt, 'fetch_price', side_effect=boom), \
+                redirect_stdout(out):
+            pt.strategies_command(portfolio, ['status'])
+        self.assertIn('could not fetch', out.getvalue())
+        self.assertIn('unavailable', out.getvalue())
+        # No runs yet: clean message, no network.
+        out = io.StringIO()
+        with redirect_stdout(out):
+            pt.strategies_command(fresh_portfolio(), ['status'])
+        self.assertIn('No strategy runs yet', out.getvalue())

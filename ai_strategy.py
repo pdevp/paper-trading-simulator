@@ -24,7 +24,8 @@ import statistics
 import requests
 
 from paper_trade import (DEFAULT_COINS, FEE_RATE, STARTING_CASH,
-                         ema_series, fetch_candles, rsi_series,
+                         apply_buy, apply_sell, ema_series,
+                         fetch_candles, format_price, rsi_series,
                          sma_series)
 
 # ---------- backends ----------
@@ -522,17 +523,20 @@ def overfit_reason(in_sample, out_of_sample):
     """Why a strategy looks overfit, or None if it doesn't.
 
     Flagged only when it made money in-sample and then either lost
-    money out-of-sample or its drawdown blew up (more than double
-    the in-sample drawdown, and at least 10 points worse). Merely
-    trailing buy-and-hold on unseen data is NOT overfitting — a
-    capital-preservation strategy that stays positive with small
-    drawdown in both periods is doing its job even when holding
-    would have made more."""
+    money out-of-sample AND did worse than buy-and-hold there, or
+    its drawdown blew up (more than double the in-sample drawdown,
+    and at least 10 points worse). Losing a little while
+    buy-and-hold cratered is NOT overfitting — e.g. -5.6%
+    out-of-sample against buy-and-hold -36% is a
+    capital-preservation strategy doing exactly its job. Merely
+    trailing a rising buy-and-hold is not flagged either."""
     if in_sample['return_pct'] <= 0:
         return None
     reasons = []
-    if out_of_sample['return_pct'] < 0:
-        reasons.append('lost money out-of-sample')
+    buy_hold = out_of_sample.get('buy_hold_pct', 0.0)
+    if out_of_sample['return_pct'] < min(0.0, buy_hold):
+        reasons.append('lost money out-of-sample and trailed '
+                       'buy-and-hold')
     in_dd = in_sample['max_drawdown_pct']
     if out_of_sample['max_drawdown_pct'] > max(2 * in_dd, in_dd + 10):
         reasons.append('drawdown blew up out-of-sample')
@@ -774,7 +778,7 @@ A condition is one of:
   {volume_example}
 Indicators: rsi, sma, ema, price, volume_ratio (volume / its window average).
 Operators: "<", ">", "crosses_above", "crosses_below".
-Note: crosses_above/crosses_below fire ONLY on the single candle where the cross happens and suit slow trend entries (one entry per signal). ">" / "<" state entries (e.g. sma 50 ">" sma 200, "already above") can enter any time the state holds, but they re-buy immediately after a stop-loss/trailing-stop exit while it still holds, causing churn (many trades and fees) — prefer crosses for slow trend; if you use a state entry, avoid tight stops or accept many trades.
+Note: crosses_above/crosses_below fire ONLY on the single candle where the cross happens and suit slow trend entries (one entry per signal). ">" / "<" state entries (e.g. sma 50 ">" sma 200, "already above") can enter any time the state holds, but they re-buy immediately after a stop-loss/trailing-stop exit while it still holds, causing churn (many trades and fees) — prefer crosses for slow trend; if you use a state entry, avoid tight stops or accept many trades. Never AND two crosses_* entry conditions together: both crosses must happen on the exact same candle, so it almost never fires and the strategy never trades — use ONE cross as the trigger plus state (">"/"<") filters instead.
 Windows are in {spec['unit']}, {MIN_WINDOW}-{spec['max_window']}. At most 4 entry and 4 exit conditions.
 Every strategy needs an exit rule or a stop/take-profit."""
 
@@ -981,23 +985,63 @@ def _resolve_validate_coins(validate_coins, coin):
 def multi_coin_summary(results):
     """Aggregate per-coin held-out results into a summary dict.
 
-    results: [{'coin', 'return_pct', 'buy_hold_pct', ...}, ...].
-    Returns None for an empty list. 'beat' counts coins where the
-    strategy's return beat that coin's buy-and-hold."""
+    results: [{'coin', 'return_pct', 'buy_hold_pct', 'trade_count'},
+    ...]. Returns None for an empty list. Median/worst/beat/
+    positive are computed over coins the strategy actually traded
+    on only: a never-traded coin sits at 0.00%, which would
+    otherwise flatter the median and count as "beat buy-and-hold"
+    in any downtrend. 'total' is coins checked, 'traded' how many
+    it traded on; median/worst are None when it traded nowhere.
+    A result without 'trade_count' counts as traded (older saved
+    summaries predate the field)."""
     if not results:
         return None
-    returns = [r['return_pct'] for r in results]
-    worst = min(results, key=lambda r: r['return_pct'])
-    return {
+    traded = [r for r in results if r.get('trade_count', 1)]
+    summary = {
         'coins': [r['coin'] for r in results],
-        'median_return_pct': statistics.median(returns),
-        'worst_coin': worst['coin'],
-        'worst_return_pct': worst['return_pct'],
-        'beat_buy_hold': sum(1 for r in results
-                             if r['return_pct'] > r['buy_hold_pct']),
-        'positive': sum(1 for r in results if r['return_pct'] > 0),
+        'median_return_pct': None,
+        'worst_coin': None,
+        'worst_return_pct': None,
+        'beat_buy_hold': 0,
+        'positive': 0,
+        'traded': len(traded),
         'total': len(results),
     }
+    if traded:
+        worst = min(traded, key=lambda r: r['return_pct'])
+        summary.update({
+            'median_return_pct': statistics.median(
+                [r['return_pct'] for r in traded]),
+            'worst_coin': worst['coin'],
+            'worst_return_pct': worst['return_pct'],
+            'beat_buy_hold': sum(
+                1 for r in traded
+                if r['return_pct'] > r['buy_hold_pct']),
+            'positive': sum(1 for r in traded
+                            if r['return_pct'] > 0),
+        })
+    return summary
+
+
+def format_multi_summary_short(multi):
+    """One-line multi-coin summary for saved-strategy listings.
+
+    Handles summaries saved before traded-only medians (no
+    'traded' key: every checked coin counted) and strategies that
+    never traded on any checked coin (median is None)."""
+    if not multi:
+        return None
+    total = multi.get('total', 0)
+    traded = multi.get('traded', total)
+    if multi.get('median_return_pct') is None:
+        return (f"multi-coin never traded "
+                f"(traded {traded}/{total})")
+    text = (f"multi-coin median "
+            f"{multi['median_return_pct']:+.1f}%, beat B&H "
+            f"{multi['beat_buy_hold']}/{traded}")
+    if traded != total:
+        text += f", traded {traded}/{total}"
+    return text
 
 
 def format_multi_coin(multi):
@@ -1011,12 +1055,19 @@ def format_multi_coin(multi):
         return [f"    multi-coin: no other coin could be checked"
                 + (f" (skipped {skipped})" if skipped else '')]
     coins = '/'.join(summary['coins'])
-    lines = [f"    multi-coin ({coins}): "
-             f"median {summary['median_return_pct']:+.1f}%, "
-             f"worst {summary['worst_coin']} "
-             f"{summary['worst_return_pct']:+.1f}%, "
-             f"beat B&H {summary['beat_buy_hold']}/{summary['total']}, "
-             f"positive {summary['positive']}/{summary['total']}"]
+    traded = summary.get('traded', summary['total'])
+    if summary['median_return_pct'] is None:
+        lines = [f"    multi-coin ({coins}): never traded on any "
+                 f"checked coin (traded {traded}/"
+                 f"{summary['total']})"]
+    else:
+        lines = [f"    multi-coin ({coins}): "
+                 f"median {summary['median_return_pct']:+.1f}%, "
+                 f"worst {summary['worst_coin']} "
+                 f"{summary['worst_return_pct']:+.1f}%, "
+                 f"beat B&H {summary['beat_buy_hold']}/{traded}, "
+                 f"positive {summary['positive']}/{traded}, "
+                 f"traded {traded}/{summary['total']}"]
     for r in multi['results']:
         lines.append(f"      {r['coin']} {r['return_pct']:+.2f}% "
                      f"(B&H {r['buy_hold_pct']:+.2f}%, "
@@ -1452,6 +1503,25 @@ def format_lab_result(result):
 
 # ---------- saved strategies (in portfolio.json) ----------
 
+def leaderboard_entry(result, rank):
+    """The leaderboard entry at 1-based rank, ready to save.
+
+    Returns a copy stamped with the run's coin/interval (the GUI
+    and CLI save through here, so any rank can be kept — the best
+    generalizer is not always #1). Raises ValueError with a
+    user-facing message for a rank off the board."""
+    leaderboard = (result or {}).get('leaderboard') or []
+    if not isinstance(rank, int) or not 1 <= rank <= len(leaderboard):
+        raise ValueError(
+            f"No strategy #{rank} — the leaderboard has "
+            f"{len(leaderboard)} "
+            f"{'strategy' if len(leaderboard) == 1 else 'strategies'}.")
+    entry = dict(leaderboard[rank - 1])
+    entry['coin'] = result.get('coin')
+    entry['interval'] = result.get('interval', 'hourly')
+    return entry
+
+
 def save_strategy(portfolio, entry):
     """Save a leaderboard entry (or bare strategy) into the portfolio.
 
@@ -1498,16 +1568,473 @@ def list_strategies(portfolio):
     return list(portfolio['strategies'])
 
 
-def delete_strategy(portfolio, name_or_index):
-    """Delete a saved strategy by name or 1-based index; return it."""
+def get_saved_strategy(portfolio, name_or_index):
+    """A saved strategy record by name or 1-based index.
+
+    Raises ValueError with a user-facing message when there is no
+    such saved strategy (same wording delete_strategy has always
+    used)."""
     portfolio.setdefault('strategies', [])
     strategies = portfolio['strategies']
-    if isinstance(name_or_index, int) or str(name_or_index).isdigit():
+    if isinstance(name_or_index, int) \
+            or str(name_or_index).isdigit():
         index = int(name_or_index) - 1
         if not 0 <= index < len(strategies):
             raise ValueError(f"No saved strategy #{name_or_index}.")
-        return strategies.pop(index)
-    for i, record in enumerate(strategies):
+        return strategies[index]
+    for record in strategies:
         if record.get('name') == name_or_index:
-            return strategies.pop(i)
+            return record
     raise ValueError(f"No saved strategy named '{name_or_index}'.")
+
+
+def delete_strategy(portfolio, name_or_index):
+    """Delete a saved strategy by name or 1-based index; return it.
+
+    Refused while the strategy holds an open live position (see
+    activate_strategy): deleting the rules out from under a position
+    would leave coin nobody is watching. Exit the position first
+    (`strategies run <number>`), then delete. A flat run's P/L
+    record is kept in strategy_runs either way."""
+    record = get_saved_strategy(portfolio, name_or_index)
+    for run in portfolio.get('strategy_runs') or []:
+        if _run_name(run) == record.get('name') \
+                and (run.get('position_amount') or 0) > 0:
+            raise ValueError(
+                f"Cannot delete '{record['name']}': it has an open "
+                f"strategy position of "
+                f"{_fmt_amount(run['position_amount'])} "
+                f"{run.get('coin', '')}. Exit it first with "
+                f"'python paper_trade.py strategies run <number> "
+                f"{run.get('coin', '')}', then delete.")
+    portfolio['strategies'].remove(record)
+    return record
+
+
+# ---------- live strategy runs (approval-gated, paper only) ----------
+#
+# A saved strategy can be *run* against live prices, one check at a
+# time: evaluate_strategy looks at the last CLOSED candle and says
+# buy / sell / hold; nothing trades until the user approves and
+# execute_strategy_signal is called. There is no background watcher
+# and no silent auto-trading — the CLI asks every time. Each run
+# (strategy name + coin) tracks its own position separately from any
+# coin bought by hand, tags its trades in history as
+# 'strategy:<name>', and remembers the coin price at activation so
+# its P/L can be compared with simply buying and holding the coin
+# over the same period. All of this is pure/testable: no network
+# here, candles and prices are passed in.
+
+def _run_name(run):
+    return run.get('name') or run.get('strategy_name')
+
+
+def _fmt_amount(amount):
+    return f"{amount:.8f}".rstrip('0').rstrip('.') or '0'
+
+
+def _record_strategy(record):
+    """(validated strategy, interval) for a saved record.
+
+    Records saved by save_strategy wrap the rules in 'strategy' with
+    the lab interval beside them; a bare strategy dict is accepted
+    too. Validation uses the record's own interval, so a daily
+    SMA(200) is not judged by hourly window caps."""
+    if isinstance(record, dict) and 'strategy' in record:
+        interval = normalize_interval(record.get('interval')
+                                      or 'hourly')
+        return validate_strategy(record['strategy'], interval), interval
+    interval = normalize_interval(
+        record.get('interval') if isinstance(record, dict)
+        else 'hourly')
+    return validate_strategy(record, interval), interval
+
+
+def activate_strategy(portfolio, record, coin, price):
+    """Create (or reuse) the live run for a strategy on a coin.
+
+    Keyed by strategy name + coin. The first activation stamps
+    started_at and benchmark_price (the buy-and-hold comparison
+    point); re-activating the same name+coin returns the existing
+    run untouched — benchmark, open position, and totals are never
+    reset by checking again."""
+    if price is None or price <= 0:
+        raise ValueError("Activation price must be more than $0.")
+    name = record.get('name') if isinstance(record, dict) else None
+    if not name:
+        name = _record_strategy(record)[0]['name']
+    coin = str(coin).upper()
+    runs = portfolio.setdefault('strategy_runs', [])
+    for run in runs:
+        if _run_name(run) == name and run.get('coin') == coin:
+            # Fill defaults for runs written by older/hand-edited
+            # files without disturbing anything already recorded.
+            run.setdefault('name', name)
+            run.setdefault('started_at', None)
+            run.setdefault('benchmark_price', price)
+            run.setdefault('position_amount', 0.0)
+            run.setdefault('entry_price', None)
+            run.setdefault('peak_price', None)
+            run.setdefault('invested_total', 0.0)
+            run.setdefault('returned_total', 0.0)
+            run.setdefault('trades', 0)
+            return run
+    run = {
+        'name': name,
+        'coin': coin,
+        'interval': normalize_interval(
+            record.get('interval') if isinstance(record, dict)
+            else 'hourly'),
+        'started_at': datetime.datetime.now().strftime(
+            '%Y-%m-%d %H:%M:%S'),
+        'benchmark_price': float(price),
+        'position_amount': 0.0,
+        'entry_price': None,
+        'peak_price': None,
+        'invested_total': 0.0,
+        'returned_total': 0.0,
+        'trades': 0,
+    }
+    runs.append(run)
+    return run
+
+
+def _protective_exit(strategy, run, price):
+    """(kind, reason) when a stop/take-profit/trailing stop is hit
+    at `price`, else (None, None). Same conservative order as the
+    backtester: stop-loss, then trailing stop, then take-profit.
+    The caller has already folded `price` into the run's peak."""
+    entry = run.get('entry_price')
+    if entry is None or entry <= 0 or price is None:
+        return None, None
+    if strategy['stop_loss_pct'] is not None:
+        stop = entry * (1 - strategy['stop_loss_pct'] / 100)
+        if price <= stop:
+            return 'stop-loss', (
+                f"Stop-loss {strategy['stop_loss_pct']:g}% hit: "
+                f"price {format_price(price)} is at or below the "
+                f"{format_price(stop)} stop (entry "
+                f"{format_price(entry)}).")
+    if strategy['trailing_stop_pct'] is not None:
+        peak = run.get('peak_price') or entry
+        trail = peak * (1 - strategy['trailing_stop_pct'] / 100)
+        if price <= trail:
+            return 'trailing stop', (
+                f"Trailing stop {strategy['trailing_stop_pct']:g}% "
+                f"hit: price {format_price(price)} is at or below "
+                f"{format_price(trail)}, that far under the peak "
+                f"{format_price(peak)} since entry.")
+    if strategy['take_profit_pct'] is not None:
+        take = entry * (1 + strategy['take_profit_pct'] / 100)
+        if price >= take:
+            return 'take-profit', (
+                f"Take-profit {strategy['take_profit_pct']:g}% hit: "
+                f"price {format_price(price)} is at or above the "
+                f"{format_price(take)} target (entry "
+                f"{format_price(entry)}).")
+    return None, None
+
+
+def evaluate_strategy(record, run, candles, current_price=None,
+                      now=None):
+    """What should this run do now? Pure: no network, no trades.
+
+    Signals are read off the last CLOSED candle only — a candle is
+    closed when candle time + interval <= now (the CLI passes
+    now=time.time(); now=None treats every candle as closed, for
+    tests). The still-forming candle is ignored even if it would
+    flip the signal, so a signal never un-fires. Condition math is
+    the backtester's own _condition_series, so live logic matches
+    what was backtested exactly: entry needs ALL entry conditions,
+    exit needs ANY exit condition.
+
+    Flat + entry -> buy; in position + exit -> sell; flat + exit
+    and in position + entry -> hold (nothing to sell / no
+    double-buy). While in a position, stop-loss / take-profit /
+    trailing stop against current_price (peak folded up first, and
+    kept on the run) take precedence over the exit rule — they
+    guard the position between candle closes.
+
+    Returns a dict: action ('buy'/'sell'/'hold'), plain-English
+    reason, signal candle time/close, price used, entry/exit
+    condition checklists ({description, met}), and state flags.
+    Cross (crosses_above/below) signals fire only on the candle
+    where the cross happens: check after a candle closes, or that
+    one signal is gone."""
+    strategy, interval = _record_strategy(record)
+    minutes = INTERVALS[interval]['kraken_minutes']
+    candles = list(candles or [])
+    if now is None:
+        closed = candles
+    else:
+        closed = [c for c in candles
+                  if c.get('time') is None
+                  or c['time'] + minutes * 60 <= now]
+    last = closed[-1] if closed else None
+    if current_price is not None and current_price <= 0:
+        raise ValueError("Current price must be more than $0.")
+    price = current_price if current_price is not None else (
+        last['close'] if last else None)
+    in_position = (run.get('position_amount') or 0) > 0
+    if in_position and price is not None:
+        peak = run.get('peak_price') or run.get('entry_price') or price
+        run['peak_price'] = max(peak, price)
+
+    signal = {
+        'action': 'hold',
+        'reason': '',
+        'strategy': strategy['name'],
+        'coin': run.get('coin'),
+        'interval': interval,
+        'signal_time': last.get('time') if last else None,
+        'signal_close': last['close'] if last else None,
+        'price': price,
+        'current_price': current_price,
+        'in_position': in_position,
+        'entry_met': False,
+        'exit_met': False,
+        'entry_conditions': [],
+        'exit_conditions': [],
+        'protective': None,
+        'closed_candles': len(closed),
+    }
+
+    # Protective exits first: they do not wait for a candle close.
+    if in_position:
+        kind, reason = _protective_exit(strategy, run, price)
+        if kind:
+            signal.update(action='sell', reason=reason,
+                          protective=kind)
+            return signal
+
+    if not closed:
+        signal['reason'] = (
+            "No closed candle yet at this interval, so there is no "
+            "signal to read. Check again after the current candle "
+            "closes.")
+        return signal
+
+    cache = {}
+    entry_series = [_condition_series(closed, c, cache)
+                    for c in strategy['entry']]
+    exit_series = [_condition_series(closed, c, cache)
+                   for c in strategy['exit']]
+    signal['entry_conditions'] = [
+        {'description': _describe_condition(c, interval),
+         'met': bool(series[-1])}
+        for c, series in zip(strategy['entry'], entry_series)]
+    signal['exit_conditions'] = [
+        {'description': _describe_condition(c, interval),
+         'met': bool(series[-1])}
+        for c, series in zip(strategy['exit'], exit_series)]
+    signal['entry_met'] = all(d['met']
+                              for d in signal['entry_conditions'])
+    signal['exit_met'] = any(d['met']
+                             for d in signal['exit_conditions'])
+
+    # Indicators that need more history than we have read as "not
+    # met" in the series; say so plainly instead of implying the
+    # rule was checked and failed.
+    windows = [c.get('window') or 0
+               for c in strategy['entry'] + strategy['exit']]
+    windows += [c.get('compare_window') or 0
+                for c in strategy['entry'] + strategy['exit']]
+    needed = max(windows + [1])
+    if len(closed) < needed:
+        signal['reason'] = (
+            f"Not enough closed candles yet: this strategy needs "
+            f"{needed} {interval} candles for its indicators and "
+            f"only {len(closed)} are available. Holding.")
+        return signal
+
+    entry_text = ' AND '.join(d['description']
+                              for d in signal['entry_conditions'])
+    met_exits = [d['description'] for d in signal['exit_conditions']
+                 if d['met']]
+    if not in_position and signal['entry_met']:
+        signal.update(action='buy', reason=(
+            f"Entry rule met on the last closed candle: "
+            f"{entry_text}."))
+    elif in_position and signal['exit_met']:
+        signal.update(action='sell', reason=(
+            f"Exit rule met on the last closed candle: "
+            f"{' OR '.join(met_exits)}."))
+    elif not in_position and signal['exit_met']:
+        signal['reason'] = (
+            f"Exit rule is met ({' OR '.join(met_exits)}) but the "
+            f"strategy holds no position, so there is nothing to "
+            f"sell. Holding flat.")
+    elif in_position and signal['entry_met']:
+        signal['reason'] = (
+            f"Already holding a strategy position and the entry "
+            f"rule is still met ({entry_text}) — no double-buy. "
+            f"Holding.")
+    elif in_position:
+        signal['reason'] = (
+            "Holding the strategy position; the exit rule is not "
+            "met on the last closed candle.")
+    else:
+        unmet = [d['description']
+                 for d in signal['entry_conditions'] if not d['met']]
+        signal['reason'] = (
+            f"Entry rule not met on the last closed candle "
+            f"(waiting on: {'; '.join(unmet)}). Holding flat.")
+    return signal
+
+
+def execute_strategy_signal(portfolio, record, run, coin, signal,
+                            price):
+    """Execute an approved buy/sell signal. Paper money only.
+
+    Buy: spends position_pct% of the portfolio's available cash
+    (portfolio['cash'] already excludes cash reserved by limit-buy
+    orders) through apply_buy, tagged source='strategy:<name>' in
+    history. Sell: sells exactly the run's own position_amount
+    through apply_sell with the same tag — coin bought by hand is
+    never touched. If holdings have fallen below the run's
+    position (a manual sale or reservation ate into it), the sell
+    is refused with a clear error and nothing changes.
+
+    Callers must get the user's approval first; this function is
+    the point of no return. Returns a summary dict of the trade."""
+    strategy, _interval = _record_strategy(record)
+    coin = str(coin).upper()
+    if run.get('coin') and run['coin'] != coin:
+        raise ValueError(
+            f"This run is for {run['coin']}, not {coin}.")
+    if _run_name(run) and _run_name(run) != strategy['name']:
+        raise ValueError(
+            f"This run belongs to '{_run_name(run)}', not "
+            f"'{strategy['name']}'.")
+    action = (signal or {}).get('action')
+    if action not in ('buy', 'sell'):
+        raise ValueError(
+            f"Nothing to execute: signal action is "
+            f"{action!r}, not 'buy' or 'sell'.")
+    if price is None or price <= 0:
+        raise ValueError("Price must be more than $0.")
+    source = f"strategy:{strategy['name']}"
+    if action == 'buy':
+        if (run.get('position_amount') or 0) > 0:
+            raise ValueError(
+                f"'{strategy['name']}' already holds a position "
+                f"in {coin}; refusing to double-buy.")
+        dollars = round(portfolio.get('cash', 0)
+                        * strategy['position_pct'] / 100, 2)
+        if dollars <= 0:
+            raise ValueError(
+                f"No available cash to buy with (cash is "
+                f"${portfolio.get('cash', 0):,.2f}; cash reserved "
+                f"by limit orders does not count).")
+        amount, fee = apply_buy(portfolio, coin, dollars, price,
+                                source=source)
+        run['position_amount'] = amount
+        run['entry_price'] = float(price)
+        run['peak_price'] = float(price)
+        run['invested_total'] = (run.get('invested_total') or 0) \
+            + dollars
+        run['trades'] = (run.get('trades') or 0) + 1
+        return {'action': 'buy', 'coin': coin, 'dollars': dollars,
+                'amount': amount, 'fee': fee, 'price': price,
+                'source': source}
+    amount = run.get('position_amount') or 0
+    if amount <= 0:
+        raise ValueError(
+            f"'{strategy['name']}' holds no {coin} position to "
+            f"sell.")
+    held = (portfolio.get('holdings') or {}).get(coin, 0)
+    if held < amount - 1e-12:
+        raise ValueError(
+            f"Cannot sell the strategy position: it holds "
+            f"{_fmt_amount(amount)} {coin} but the portfolio only "
+            f"has {_fmt_amount(held)} {coin} available — a manual "
+            f"sale or a reserved order has eaten into it. Nothing "
+            f"was changed; buy the difference back or cancel the "
+            f"reservation, then run the strategy again.")
+    dollars = amount * price
+    sold, fee = apply_sell(portfolio, coin, dollars, price,
+                           source=source)
+    run['returned_total'] = (run.get('returned_total') or 0) \
+        + (dollars - fee)
+    run['trades'] = (run.get('trades') or 0) + 1
+    run['position_amount'] = 0.0
+    run['entry_price'] = None
+    run['peak_price'] = None
+    return {'action': 'sell', 'coin': coin, 'dollars': dollars,
+            'amount': sold, 'fee': fee, 'price': price,
+            'source': source}
+
+
+def strategy_status(run, current_price):
+    """A run's standing: position, strategy P/L, buy-and-hold.
+
+    Strategy P/L is (returned + open position value - invested),
+    as dollars and as a percent of everything ever invested.
+    Buy-and-hold is the coin's own percent move since the run's
+    benchmark price at activation — the "what if I had just held
+    the coin instead" comparison over the same period. With no
+    current price (fetch failed), price-dependent fields are None
+    and the summary says so instead of guessing."""
+    amount = run.get('position_amount') or 0
+    invested = run.get('invested_total') or 0
+    returned = run.get('returned_total') or 0
+    benchmark = run.get('benchmark_price')
+    position_value = (amount * current_price
+                      if current_price is not None else None)
+    pnl = pnl_pct = buy_hold_pct = None
+    if position_value is not None:
+        pnl = returned + position_value - invested
+        if invested > 0:
+            pnl_pct = pnl / invested * 100
+    if current_price is not None and benchmark:
+        buy_hold_pct = (current_price / benchmark - 1) * 100
+    name = _run_name(run) or 'Unnamed strategy'
+    coin = run.get('coin', '')
+    if amount > 0:
+        holding = (f"holding {_fmt_amount(amount)} {coin}"
+                   + (f" worth ${position_value:,.2f}"
+                      if position_value is not None else '')
+                   + (f" (entry {format_price(run['entry_price'])})"
+                      if run.get('entry_price') else ''))
+    else:
+        holding = 'flat (no open position)'
+    if pnl is None:
+        pnl_text = 'strategy P/L unavailable (no current price)'
+    elif pnl_pct is None:
+        pnl_text = (f"strategy P/L ${pnl:+,.2f} "
+                    f"(nothing invested yet)")
+    else:
+        pnl_text = (f"strategy P/L ${pnl:+,.2f} ({pnl_pct:+.2f}% "
+                    f"on ${invested:,.2f} invested)")
+    if buy_hold_pct is None:
+        bh_text = 'buy-and-hold comparison unavailable'
+    else:
+        bh_text = (f"buy-and-hold {coin} since activation "
+                   f"{buy_hold_pct:+.2f}% (benchmark "
+                   f"{format_price(benchmark)} -> "
+                   f"{format_price(current_price)})")
+    summary = (f"'{name}' on {coin}: {holding}; invested "
+               f"${invested:,.2f}, returned ${returned:,.2f}; "
+               f"{pnl_text}; {bh_text}; "
+               f"{run.get('trades') or 0} strategy trade(s)"
+               + (f" since {run['started_at']}"
+                  if run.get('started_at') else '')
+               + '.')
+    return {
+        'name': name,
+        'coin': coin,
+        'started_at': run.get('started_at'),
+        'benchmark_price': benchmark,
+        'current_price': current_price,
+        'in_position': amount > 0,
+        'position_amount': amount,
+        'position_value': position_value,
+        'entry_price': run.get('entry_price'),
+        'invested_total': invested,
+        'returned_total': returned,
+        'pnl_dollars': pnl,
+        'pnl_pct': pnl_pct,
+        'buy_hold_pct': buy_hold_pct,
+        'trades': run.get('trades') or 0,
+        'summary': summary,
+    }
