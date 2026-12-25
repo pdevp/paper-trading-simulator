@@ -78,7 +78,10 @@ def normalize_portfolio(portfolio):
     portfolio.setdefault('orders', [])
     portfolio.setdefault('alerts', [])
     portfolio.setdefault('value_history', [])
-    portfolio.setdefault('strategies', [])
+    # Saved strategy DEFINITIONS live in strategies.json now (see
+    # load_strategies); a legacy 'strategies' key from an old
+    # portfolio.json is left in place here so it can be migrated,
+    # and save_portfolio removes it. Live runs stay here.
     portfolio.setdefault('strategy_runs', [])
     portfolio.setdefault('cost', {})
     if not portfolio.get('coins'):
@@ -115,19 +118,111 @@ def load_portfolio(path='portfolio.json'):
         return portfolio
 
 
-def save_portfolio(portfolio, path='portfolio.json'):
-    # Write to a temp file first, then swap it into place with os.replace,
-    # so a crash mid-write can never leave a half-written portfolio.json.
-    # The previous good copy is kept as '<path>.bak' for load_portfolio's
-    # recovery path.
+def _atomic_write_json(data, path):
+    """Write JSON pretty-printed via temp file + os.replace, keeping
+    the previous good copy as '<path>.bak' (crash-safe, like the
+    portfolio has always been saved)."""
     tmp_path = path + '.tmp'
     with open(tmp_path, 'w') as f:
-        json.dump(normalize_portfolio(portfolio), f, indent=2)
+        json.dump(data, f, indent=2)
+        f.write('\n')
         f.flush()
         os.fsync(f.fileno())
     if os.path.exists(path):
         shutil.copyfile(path, path + '.bak')
     os.replace(tmp_path, path)
+
+
+def strategies_path(portfolio_path=None):
+    """Where saved strategy definitions live: strategies.json beside
+    the portfolio file, or $PAPER_TRADE_STRATEGIES when set (tests).
+    Unlike portfolio.json it is meant to be committed to git — it
+    holds rules, not account state."""
+    override = os.environ.get('PAPER_TRADE_STRATEGIES')
+    if override:
+        return override
+    if portfolio_path:
+        folder = os.path.dirname(portfolio_path)
+        if folder:
+            return os.path.join(folder, 'strategies.json')
+    return 'strategies.json'
+
+
+# Paths already warned about (legacy strategies ignored because
+# strategies.json exists), so GUI refreshes don't spam the console.
+_strategies_warned = set()
+
+
+def load_strategies(portfolio=None, portfolio_path=None, path=None):
+    """Saved strategy definitions from strategies.json (a list).
+
+    Migration: if strategies.json does not exist yet but an old
+    portfolio.json still carries a 'strategies' list, those records
+    are moved into strategies.json here (and removed from
+    portfolio.json on its next save). If BOTH exist, strategies.json
+    wins and the leftover portfolio copy is ignored — the two are
+    never merged silently. A corrupted strategies.json recovers
+    from strategies.json.bak, mirroring load_portfolio."""
+    path = path or strategies_path(portfolio_path)
+    legacy = (portfolio or {}).get('strategies') or []
+    if not os.path.exists(path):
+        if legacy:
+            save_strategies(list(legacy), path=path)
+            print(f'Moved {len(legacy)} saved '
+                  f"{'strategy' if len(legacy) == 1 else 'strategies'} "
+                  f'from portfolio.json to {path} — commit that file '
+                  f'to git to back them up.')
+            return list(legacy)
+        return []
+    if legacy and path not in _strategies_warned:
+        _strategies_warned.add(path)
+        print(f'Note: {path} exists, so the old strategies list in '
+              f'portfolio.json is ignored (it will be removed on the '
+              f'next portfolio save).')
+    try:
+        with open(path, 'r') as f:
+            saved = json.load(f)
+        if not isinstance(saved, list):
+            raise json.JSONDecodeError('not a list', '', 0)
+        return saved
+    except json.JSONDecodeError:
+        backup = path + '.bak'
+        try:
+            with open(backup, 'r') as f:
+                saved = json.load(f)
+            if not isinstance(saved, list):
+                raise json.JSONDecodeError('not a list', '', 0)
+        except (FileNotFoundError, json.JSONDecodeError):
+            raise ValueError(
+                f'{path} is corrupted and no readable backup ({backup}) '
+                'exists. Fix or delete the file to start over.')
+        print(f'Warning: {path} was corrupted; recovered your saved '
+              f'strategies from {backup}.')
+        return saved
+
+
+def save_strategies(saved, portfolio_path=None, path=None):
+    """Persist saved strategy definitions to strategies.json."""
+    _atomic_write_json(list(saved),
+                       path or strategies_path(portfolio_path))
+
+
+def save_portfolio(portfolio, path='portfolio.json'):
+    # Strategy definitions moved to strategies.json: migrate a legacy
+    # list first if that file does not exist yet (so no save path —
+    # CLI startup, GUI tick — can lose them), then drop the key.
+    # Live strategy RUNS stay in portfolio.json: they are account
+    # state that changes on every check.
+    legacy = portfolio.pop('strategies', None)
+    if legacy:
+        target = strategies_path(path)
+        if not os.path.exists(target):
+            save_strategies(list(legacy), path=target)
+            print(f'Moved {len(legacy)} saved '
+                  f"{'strategy' if len(legacy) == 1 else 'strategies'} "
+                  f'from portfolio.json to {target} — commit that '
+                  f'file to git to back them up.')
+    _atomic_write_json(normalize_portfolio(portfolio), path)
 
 
 def _kraken_result(data):
@@ -1064,17 +1159,23 @@ def allocation(portfolio, prices):
 
 
 def reset_portfolio(portfolio):
-    """Start over with fresh cash. The user's coin list is kept."""
+    """Start over with fresh cash. The user's coin list and saved
+    strategy definitions (strategies.json) are kept; live strategy
+    runs are cleared with the rest of the account state."""
     normalize_portfolio(portfolio)
     coins = portfolio.get('coins')
+    # A not-yet-migrated legacy list must survive the reset too; the
+    # next save_portfolio moves it into strategies.json.
+    legacy = portfolio.get('strategies')
     portfolio.clear()
     portfolio.update({'cash': STARTING_CASH, 'holdings': {}, 'cost': {},
                       'history': [], 'orders': [], 'alerts': [],
-                      'value_history': [], 'strategies': [],
-                      'strategy_runs': [],
+                      'value_history': [], 'strategy_runs': [],
                       'next_order_id': 1, 'next_alert_id': 1})
     if coins:
         portfolio['coins'] = coins
+    if legacy:
+        portfolio['strategies'] = legacy
     normalize_portfolio(portfolio)
     return portfolio
 
@@ -1851,8 +1952,10 @@ def allocation_command(portfolio):
 def reset_command(portfolio, args):
     if '--yes' not in args:
         answer = input(f"Reset portfolio to ${STARTING_CASH:,} cash? "
-                       f"Holdings, history, orders, and alerts are erased "
-                       f"(your coin list is kept). Type 'yes' to confirm: ")
+                       f"Holdings, history, orders, alerts, and live "
+                       f"strategy runs are erased (your coin list and "
+                       f"saved strategies in strategies.json are kept). "
+                       f"Type 'yes' to confirm: ")
         if answer.strip().lower() != 'yes':
             print("Reset cancelled.")
             return
@@ -2067,8 +2170,13 @@ def lab_command(portfolio, args):
         except ValueError as e:
             print(f"\nNothing saved: {e}")
             return
-        record = ai_strategy.save_strategy(portfolio, entry)
-        save_portfolio(portfolio)
+        try:
+            saved = load_strategies(portfolio)
+        except ValueError as e:
+            print(f"\nNothing saved: {e}")
+            return
+        record = ai_strategy.save_strategy(saved, entry)
+        save_strategies(saved)
         print(f"\nSaved strategy #{save_rank} '{record['name']}'. "
               f"See it with: python paper_trade.py strategies")
         return
@@ -2076,8 +2184,13 @@ def lab_command(portfolio, args):
     answer = input(f"\nSave top strategy '{top['name']}' to your "
                    f"portfolio? [y/N] ")
     if answer.strip().lower() in ('y', 'yes'):
-        record = ai_strategy.save_strategy(portfolio, top)
-        save_portfolio(portfolio)
+        try:
+            saved = load_strategies(portfolio)
+        except ValueError as e:
+            print(f"Nothing saved: {e}")
+            return
+        record = ai_strategy.save_strategy(saved, top)
+        save_strategies(saved)
         print(f"Saved '{record['name']}'. See it with: "
               f"python paper_trade.py strategies")
 
@@ -2130,7 +2243,8 @@ def strategies_run_command(portfolio, args):
               "python paper_trade.py strategies")
         return
     try:
-        record = ai_strategy.get_saved_strategy(portfolio, args[1])
+        record = ai_strategy.get_saved_strategy(
+            load_strategies(portfolio), args[1])
     except ValueError as e:
         print(f"Error: {e}")
         return
@@ -2238,7 +2352,8 @@ def strategies_backtest_command(portfolio, args):
               "python paper_trade.py strategies")
         return
     try:
-        record = ai_strategy.get_saved_strategy(portfolio, args[1])
+        record = ai_strategy.get_saved_strategy(
+            load_strategies(portfolio), args[1])
     except ValueError as e:
         print(f"Error: {e}")
         return
@@ -2310,11 +2425,13 @@ def strategies_command(portfolio, args):
     if args and args[0].lower() in ('delete', 'remove') \
             and len(args) == 2:
         try:
-            record = ai_strategy.delete_strategy(portfolio, args[1])
+            saved = load_strategies(portfolio)
+            record = ai_strategy.delete_strategy(saved, args[1],
+                                                 portfolio)
         except ValueError as e:
             print(f"Error: {e}")
             return
-        save_portfolio(portfolio)
+        save_strategies(saved)
         print(f"Deleted saved strategy '{record['name']}'.")
         return
     if args and args[0].lower() == 'run':
@@ -2331,7 +2448,11 @@ def strategies_command(portfolio, args):
               "[run <number> [COIN] | backtest <number> [COIN] | "
               "status | delete <number>]")
         return
-    saved = ai_strategy.list_strategies(portfolio)
+    try:
+        saved = load_strategies(portfolio)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
     if not saved:
         print("No saved strategies yet. Run the lab: "
               "python paper_trade.py lab BTC ollama 3 "

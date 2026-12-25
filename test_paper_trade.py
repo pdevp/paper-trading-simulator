@@ -17,6 +17,22 @@ def fresh_portfolio():
     return pt.normalize_portfolio({'cash': 10000, 'holdings': {}})
 
 
+class StrategiesFileMixin:
+    """Point PAPER_TRADE_STRATEGIES at a fresh temp file per test,
+    so CLI/GUI strategy storage never touches the repo's real
+    strategies.json."""
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.strategies_path = os.path.join(tmp.name, 'strategies.json')
+        env = patch.dict(os.environ,
+                         {'PAPER_TRADE_STRATEGIES': self.strategies_path})
+        env.start()
+        self.addCleanup(env.stop)
+
+
 class TestFormatPrice(unittest.TestCase):
     def test_large_price(self):
         self.assertEqual(pt.format_price(46747.3), '$46,747.30')
@@ -1364,11 +1380,14 @@ class TestSavedStrategies(unittest.TestCase):
         with self.assertRaises(ValueError):
             ai.delete_strategy(portfolio, 'nope')
 
-    def test_reset_clears_strategies(self):
+    def test_reset_keeps_strategy_definitions(self):
+        # Definitions live in strategies.json now; reset must not
+        # wipe them (a not-yet-migrated legacy list survives too).
         portfolio = fresh_portfolio()
         ai.save_strategy(portfolio, GOOD_STRATEGY)
         pt.reset_portfolio(portfolio)
-        self.assertEqual(portfolio['strategies'], [])
+        self.assertEqual(len(portfolio['strategies']), 1)
+        self.assertEqual(portfolio['strategy_runs'], [])
 
 
 class TestLabCliParsing(unittest.TestCase):
@@ -1408,7 +1427,7 @@ class TestLabCliParsing(unittest.TestCase):
         self.assertEqual(goal, 'check daily trend')
 
 
-class TestLabDailyMode(unittest.TestCase):
+class TestLabDailyMode(StrategiesFileMixin, unittest.TestCase):
     """Daily-candle lab mode + per-round rejection diagnostics."""
 
     def _strategy(self, name='Daily trend', window=50):
@@ -1589,7 +1608,7 @@ class TestLabDailyMode(unittest.TestCase):
         self.assertIn('Covering 2024-01-01 to 2024-10-26', lines[1])
 
 
-class TestLabMultiCoin(unittest.TestCase):
+class TestLabMultiCoin(StrategiesFileMixin, unittest.TestCase):
     """Multi-coin generalization check on validated strategies."""
 
     def _strategy(self):
@@ -1874,7 +1893,7 @@ class TestLabTopup(unittest.TestCase):
             self.assertIn('avoid tight stops', schema)
 
 
-class TestLabSaveRankAndFlagFixes(unittest.TestCase):
+class TestLabSaveRankAndFlagFixes(StrategiesFileMixin, unittest.TestCase):
     """Save any rank; overfit flag vs buy-and-hold; AND-cross
     prompt warning; multi-coin summary over traded coins only."""
 
@@ -2042,7 +2061,7 @@ class TestLabSaveRankAndFlagFixes(unittest.TestCase):
                 pt.parse_lab_args(['BTC', bad, 'goal'], coin_map)
 
 
-class TestLiveStrategyRuns(unittest.TestCase):
+class TestLiveStrategyRuns(StrategiesFileMixin, unittest.TestCase):
     """Stage 1 live execution: approval-gated, closed-candle signals,
     strategy position tracked apart from manual holdings."""
 
@@ -2280,7 +2299,8 @@ class TestLiveStrategyRuns(unittest.TestCase):
         ai.activate_strategy(portfolio, record, 'BTC', 100.0)
         pt.reset_portfolio(portfolio)
         self.assertEqual(portfolio['strategy_runs'], [])
-        self.assertEqual(portfolio['strategies'], [])
+        # Definitions survive reset; only runs are account state.
+        self.assertEqual(len(portfolio['strategies']), 1)
 
     def test_insufficient_candles_hold_with_reason(self):
         strategy = {
@@ -2383,7 +2403,7 @@ class TestLiveStrategyRuns(unittest.TestCase):
         self.assertIn('No strategy runs yet', out.getvalue())
 
 
-class TestSavedStrategyBacktest(unittest.TestCase):
+class TestSavedStrategyBacktest(StrategiesFileMixin, unittest.TestCase):
     """`strategies backtest`: full-window replay of a saved rule,
     read-only, same numbers in CLI and GUIs."""
 
@@ -2496,3 +2516,134 @@ class TestSavedStrategyBacktest(unittest.TestCase):
                 redirect_stdout(out):
             pt.strategies_command(portfolio, ['backtest', '1'])
         self.assertIn('Error: down', out.getvalue())
+
+
+class TestStrategiesFile(StrategiesFileMixin, unittest.TestCase):
+    """strategies.json: definitions separate from portfolio.json,
+    auto-migration, corrupt recovery, reset keeps them."""
+
+    def _record(self, name='Trend follower'):
+        saved = []
+        return ai.save_strategy(saved, {
+            'name': name,
+            'entry': [{'indicator': 'price', 'op': '>', 'value': 105}],
+            'exit': [{'indicator': 'price', 'op': '<', 'value': 95}],
+            'position_pct': 50}), saved
+
+    def test_save_load_roundtrip_pretty_and_backup(self):
+        record, saved = self._record()
+        pt.save_strategies(saved)
+        with open(self.strategies_path) as f:
+            text = f.read()
+        self.assertIn('\n  {\n', text)  # pretty-printed for git
+        self.assertEqual(pt.load_strategies(), saved)
+        pt.save_strategies([])  # second save keeps previous as .bak
+        with open(self.strategies_path + '.bak') as f:
+            self.assertEqual(json.load(f), saved)
+        self.assertEqual(pt.load_strategies(), [])
+
+    def test_env_override_and_beside_portfolio_path(self):
+        self.assertEqual(pt.strategies_path(), self.strategies_path)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                pt.strategies_path(os.path.join('tmp', 'x', 'portfolio.json')),
+                os.path.join('tmp', 'x', 'strategies.json'))
+            self.assertEqual(pt.strategies_path(), 'strategies.json')
+
+    def test_migration_from_legacy_portfolio_on_load(self):
+        record, saved = self._record()
+        portfolio = fresh_portfolio()
+        portfolio['strategies'] = saved
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            loaded = pt.load_strategies(portfolio)
+        self.assertEqual(loaded, saved)
+        self.assertIn('Moved 1 saved strategy', out.getvalue())
+        self.assertTrue(os.path.exists(self.strategies_path))
+        # Next portfolio save drops the legacy key for good.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'portfolio.json')
+            pt.save_portfolio(portfolio, path)
+            with open(path) as f:
+                self.assertNotIn('strategies', json.load(f))
+
+    def test_migration_on_portfolio_save_before_any_load(self):
+        # CLI startup / GUI ticks save the portfolio immediately;
+        # that save alone must migrate, never lose definitions.
+        record, saved = self._record()
+        portfolio = fresh_portfolio()
+        portfolio['strategies'] = saved
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'portfolio.json')
+            pt.save_portfolio(portfolio, path)
+            with open(path) as f:
+                self.assertNotIn('strategies', json.load(f))
+        self.assertEqual(pt.load_strategies(), saved)
+
+    def test_strategies_file_wins_over_legacy(self):
+        record, saved = self._record()
+        pt.save_strategies(saved)
+        portfolio = fresh_portfolio()
+        portfolio['strategies'] = [{'name': 'Stale copy'}]
+        pt._strategies_warned.discard(self.strategies_path)
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            loaded = pt.load_strategies(portfolio)
+        self.assertEqual([r['name'] for r in loaded],
+                         ['Trend follower'])
+        self.assertIn('ignored', out.getvalue())
+
+    def test_corrupt_recovers_from_backup_then_clear_error(self):
+        record, saved = self._record()
+        pt.save_strategies(saved)
+        pt.save_strategies(saved)  # creates .bak
+        with open(self.strategies_path, 'w') as f:
+            f.write('{not json')
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(pt.load_strategies(), saved)
+        self.assertIn('recovered', out.getvalue())
+        with open(self.strategies_path + '.bak', 'w') as f:
+            f.write('nope')
+        with self.assertRaises(ValueError):
+            pt.load_strategies()
+
+    def test_reset_keeps_definitions_clears_runs(self):
+        record, saved = self._record()
+        pt.save_strategies(saved)
+        portfolio = fresh_portfolio()
+        ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        pt.reset_portfolio(portfolio)
+        self.assertEqual(portfolio['strategy_runs'], [])
+        self.assertEqual(pt.load_strategies(portfolio), saved)
+
+    def test_cli_list_and_delete_read_strategies_file(self):
+        record, saved = self._record()
+        pt.save_strategies(saved)
+        portfolio = fresh_portfolio()  # no legacy key at all
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            pt.strategies_command(portfolio, [])
+        self.assertIn('Trend follower', out.getvalue())
+        out = io.StringIO()
+        with redirect_stdout(out):
+            pt.strategies_command(portfolio, ['delete', '1'])
+        self.assertIn('Deleted saved strategy', out.getvalue())
+        self.assertEqual(pt.load_strategies(), [])
+
+    def test_delete_blocked_with_open_position(self):
+        record, saved = self._record()
+        portfolio = fresh_portfolio()
+        run = ai.activate_strategy(portfolio, record, 'BTC', 100.0)
+        run['position_amount'] = 0.5
+        with self.assertRaises(ValueError):
+            ai.delete_strategy(saved, 1, portfolio)
+        self.assertEqual(len(saved), 1)

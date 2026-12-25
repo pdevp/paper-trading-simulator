@@ -1501,7 +1501,7 @@ def format_lab_result(result):
     return lines
 
 
-# ---------- saved strategies (in portfolio.json) ----------
+# ---------- saved strategies (definitions in strategies.json) ----------
 
 def leaderboard_entry(result, rank):
     """The leaderboard entry at 1-based rank, ready to save.
@@ -1522,13 +1522,24 @@ def leaderboard_entry(result, rank):
     return entry
 
 
-def save_strategy(portfolio, entry):
-    """Save a leaderboard entry (or bare strategy) into the portfolio.
+def _saved_list(saved):
+    """The mutable records list behind `saved`.
+
+    New code passes the list loaded from strategies.json
+    (paper_trade.load_strategies); a portfolio dict is still
+    accepted for old callers, using its legacy 'strategies' list."""
+    if isinstance(saved, dict):
+        return saved.setdefault('strategies', [])
+    return saved
+
+
+def save_strategy(saved, entry):
+    """Save a leaderboard entry (or bare strategy) into the saved list.
 
     entry: a run_lab leaderboard entry or a strategy dict. Replaces a
     saved strategy with the same name. Returns the saved record.
-    """
-    portfolio.setdefault('strategies', [])
+    The caller persists the list (paper_trade.save_strategies)."""
+    strategies = _saved_list(saved)
     if isinstance(entry, dict) and 'strategy' in entry:
         interval = normalize_interval(entry.get('interval')
                                       or 'hourly')
@@ -1557,25 +1568,23 @@ def save_strategy(portfolio, entry):
                   'coin': None, 'in_sample_pct': None,
                   'out_of_sample_pct': None, 'overfit': False,
                   'multi_coin': None}
-    portfolio['strategies'] = [s for s in portfolio['strategies']
-                               if s.get('name') != record['name']]
-    portfolio['strategies'].append(record)
+    strategies[:] = [s for s in strategies
+                     if s.get('name') != record['name']]
+    strategies.append(record)
     return record
 
 
-def list_strategies(portfolio):
-    portfolio.setdefault('strategies', [])
-    return list(portfolio['strategies'])
+def list_strategies(saved):
+    return list(_saved_list(saved))
 
 
-def get_saved_strategy(portfolio, name_or_index):
+def get_saved_strategy(saved, name_or_index):
     """A saved strategy record by name or 1-based index.
 
     Raises ValueError with a user-facing message when there is no
     such saved strategy (same wording delete_strategy has always
     used)."""
-    portfolio.setdefault('strategies', [])
-    strategies = portfolio['strategies']
+    strategies = _saved_list(saved)
     if isinstance(name_or_index, int) \
             or str(name_or_index).isdigit():
         index = int(name_or_index) - 1
@@ -1588,16 +1597,20 @@ def get_saved_strategy(portfolio, name_or_index):
     raise ValueError(f"No saved strategy named '{name_or_index}'.")
 
 
-def delete_strategy(portfolio, name_or_index):
+def delete_strategy(saved, name_or_index, portfolio=None):
     """Delete a saved strategy by name or 1-based index; return it.
 
     Refused while the strategy holds an open live position (see
     activate_strategy): deleting the rules out from under a position
     would leave coin nobody is watching. Exit the position first
     (`strategies run <number>`), then delete. A flat run's P/L
-    record is kept in strategy_runs either way."""
-    record = get_saved_strategy(portfolio, name_or_index)
-    for run in portfolio.get('strategy_runs') or []:
+    record is kept in strategy_runs either way. `portfolio` (for the
+    live runs) may be omitted only when `saved` is a portfolio dict.
+    The caller persists the list (paper_trade.save_strategies)."""
+    record = get_saved_strategy(saved, name_or_index)
+    if portfolio is None and isinstance(saved, dict):
+        portfolio = saved
+    for run in (portfolio or {}).get('strategy_runs') or []:
         if _run_name(run) == record.get('name') \
                 and (run.get('position_amount') or 0) > 0:
             raise ValueError(
@@ -1607,7 +1620,7 @@ def delete_strategy(portfolio, name_or_index):
                 f"{run.get('coin', '')}. Exit it first with "
                 f"'python paper_trade.py strategies run <number> "
                 f"{run.get('coin', '')}', then delete.")
-    portfolio['strategies'].remove(record)
+    _saved_list(saved).remove(record)
     return record
 
 

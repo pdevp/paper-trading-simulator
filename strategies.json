@@ -1,0 +1,72 @@
+[
+  {
+    "name": "Dual SMA Trend",
+    "strategy": {
+      "name": "Dual SMA Trend",
+      "entry": [
+        {
+          "indicator": "sma",
+          "op": "crosses_above",
+          "window": 20,
+          "compare_indicator": "sma",
+          "compare_window": 100
+        }
+      ],
+      "exit": [
+        {
+          "indicator": "sma",
+          "op": "crosses_below",
+          "window": 20,
+          "compare_indicator": "sma",
+          "compare_window": 100
+        }
+      ],
+      "stop_loss_pct": 8.0,
+      "take_profit_pct": null,
+      "trailing_stop_pct": 4.0,
+      "position_pct": 85.0
+    },
+    "interval": "daily",
+    "description": "Buy with 85% of cash when SMA(20) crosses above SMA(100); sell when SMA(20) crosses below SMA(100) OR stop-loss 8% OR trailing stop 4%.",
+    "coin": "BTC",
+    "in_sample_pct": -2.14,
+    "out_of_sample_pct": -1.48,
+    "overfit": false,
+    "multi_coin": null
+  },
+  {
+    "name": "Trend Guardian",
+    "strategy": {
+      "name": "Trend Guardian",
+      "entry": [
+        {
+          "indicator": "ema",
+          "op": "crosses_above",
+          "window": 60,
+          "compare_indicator": "ema",
+          "compare_window": 120
+        }
+      ],
+      "exit": [
+        {
+          "indicator": "ema",
+          "op": "crosses_below",
+          "window": 60,
+          "compare_indicator": "ema",
+          "compare_window": 120
+        }
+      ],
+      "stop_loss_pct": 8.0,
+      "take_profit_pct": null,
+      "trailing_stop_pct": 4.0,
+      "position_pct": 80.0
+    },
+    "interval": "daily",
+    "description": "Buy with 80% of cash when EMA(60) crosses above EMA(120); sell when EMA(60) crosses below EMA(120) OR stop-loss 8% OR trailing stop 4%.",
+    "coin": "BTC",
+    "in_sample_pct": -0.98,
+    "out_of_sample_pct": 1.23,
+    "overfit": false,
+    "multi_coin": null
+  }
+]

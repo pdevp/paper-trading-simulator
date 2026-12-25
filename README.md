@@ -74,7 +74,7 @@ cd paper-trading-simulator
 | `python paper_trade.py strategies status` | Live strategy runs: position, strategy P/L, and buy-and-hold since activation |
 | `python paper_trade.py value-history` | Summary of recorded portfolio-value snapshots |
 | `python paper_trade.py export` | Write `history.csv`, `report.csv`, and `portfolio.xlsx` (`export history` / `export report` / `export xlsx` for one) |
-| `python paper_trade.py reset` | Start over with fresh $10,000 (asks first; `--yes` skips; coin list kept) |
+| `python paper_trade.py reset` | Start over with fresh $10,000 (asks first; `--yes` skips; coin list and saved strategies kept) |
 
 Amounts are in dollars. Buys are limited by the cash available, and sells
 by the value of the coin held. The coin is optional in most commands and
@@ -168,8 +168,9 @@ to install. `export history`, `export report`, and `export xlsx`
 write just one of them.
 
 `reset` starts over with fresh $10,000: holdings, history, orders,
-alerts, and value snapshots are erased, but your managed coin list is
-kept. It
+alerts, value snapshots, and live strategy runs are erased, but your
+managed coin list and your saved strategy definitions
+(`strategies.json`) are kept. It
 asks for confirmation unless you pass `--yes`.
 
 ### AI Strategy Lab
@@ -300,8 +301,11 @@ python paper_trade.py strategies
 The CLI offers to save the winning strategy — or, with the
 `save-rank=N` token before the goal, saves leaderboard rank N
 directly with no prompt (the best generalizer by multi-coin median
-is not always #1). Saved strategies live in
-`portfolio.json` (already git-ignored) and are listed by `strategies`
+is not always #1). Saved strategy **definitions** live in
+`strategies.json` beside `portfolio.json` — pretty-printed and
+meant to be committed to git, so your keepers are backed up with
+the code (only `strategies.json.bak`/`.tmp` are git-ignored).
+They are listed by `strategies`
 with their interval (strategies saved before daily mode existed show
 as hourly) and their multi-coin summary when the run checked other
 coins. The GUI's **Lab** tab does the same — a **Save rank #**
@@ -360,7 +364,10 @@ invested), and the buy-and-hold comparison — the coin's own percent
 move since that benchmark, so you can see whether the strategy beat
 simply holding the coin over the same period. Deleting a strategy
 with an open position is refused until you exit it; `reset` clears
-runs along with everything else. Paper money only, as everywhere in
+runs but keeps the saved definitions in `strategies.json`. Live
+runs (position, benchmark, P/L) stay in `portfolio.json` — they are
+account state that changes on every check, so they would dirty a
+git-tracked file for nothing. Paper money only, as everywhere in
 this simulator. Restart the GUI after updating so it loads the new
 buttons.
 
@@ -449,7 +456,7 @@ you get a dark-themed window with:
   in the list to fill the form;
   double-click a pending order to cancel it or an alert to delete it
 - Export (CSV + .xlsx) and Reset buttons in the header (Reset asks for
-  confirmation and keeps your coin list)
+  confirmation and keeps your coin list and saved strategies)
 - A live price stream over Kraken's public WebSocket feed: prices,
   holdings, the allocation chart, and the chart's current point update
   as trades happen, and limit orders/alerts are checked on every tick.
@@ -467,15 +474,25 @@ Portfolio state lives in a local `portfolio.json` file, created on first
 run with $10,000 cash and no holdings. Every buy and sell is recorded in
 its `history` list, including the fee; pending limit orders and price
 alerts live in its `orders` and `alerts` lists; value snapshots live
-in its `value_history` list; saved Strategy Lab strategies
-live in its `strategies` list and their live runs in its
+in its `value_history` list; live strategy runs live in its
 `strategy_runs` list; and your managed coin
-list lives in its `coins` table. Saves are atomic (written to a temp
+list lives in its `coins` table. Saved strategy **definitions**
+live separately in `strategies.json` (override the location with
+the `PAPER_TRADE_STRATEGIES` environment variable; the CustomTkinter
+GUI's `PAPER_TRADE_PORTFOLIO` override puts it beside that portfolio
+file). Saves of both files are atomic (written to a temp
 file, then swapped into place) and the previous good copy is kept as
-`portfolio.json.bak`; if `portfolio.json` is ever corrupted, the
-program recovers from that backup instead of crashing. The file is
-listed in `.gitignore`, so
-your portfolio stays on your own machine and is never committed.
+`<file>.bak`; if either file is ever corrupted, the
+program recovers from that backup instead of crashing.
+`portfolio.json` is listed in `.gitignore`, so
+your portfolio stays on your own machine and is never committed;
+`strategies.json` is deliberately **not** ignored — commit it.
+Older versions kept definitions inside `portfolio.json`; on first
+run they are moved into `strategies.json` automatically (you will
+see a "Moved N saved strategies..." message) and removed from
+`portfolio.json` on its next save. If both files somehow contain
+strategies, `strategies.json` wins and the portfolio copy is
+ignored — they are never merged silently.
 
 Prices come from Kraken's public ticker endpoint; the chart uses its
 public OHLC endpoint (hourly candles). Each coin entry is
@@ -498,4 +515,5 @@ parameter sweep, Strategy Lab rule validation/backtesting/
 loop (AI replies mocked), chart indicators, the report math, atomic saves with
 backup recovery, live-stream message parsing, and old portfolio files. They pass prices in directly
 or mock Kraken's replies, so they need no network and never touch your
-real `portfolio.json`.
+real `portfolio.json` or `strategies.json` (strategy storage is
+pointed at a temp file via `PAPER_TRADE_STRATEGIES`).

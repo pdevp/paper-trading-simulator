@@ -14,6 +14,8 @@ Install and run (from the repo folder):
     python paper_trade_ctk.py
 
 Optional: set PAPER_TRADE_PORTFOLIO to use a different portfolio
+file (saved strategies then live in strategies.json beside it, or
+set PAPER_TRADE_STRATEGIES to point elsewhere)
 file (handy for trying it on a copy first).
 """
 
@@ -57,13 +59,14 @@ from paper_trade import (CHART_RANGES, FEE_RATE, KrakenError,
                          fetch_price, fetch_tickers, format_alert,
                          format_backtest, format_coin, format_order,
                          format_price, format_sweep, get_coins,
-                         load_portfolio, parse_ticker_message, place_alert,
+                         load_portfolio, load_strategies, parse_ticker_message,
+                         place_alert,
                          place_limit_order, place_protective_order,
                          process_orders_and_alerts,
                          record_value_snapshot, remove_coin,
                          reserved_amount, reserved_cash, reset_coins,
                          reset_portfolio, resolve_coin_pair,
-                         save_portfolio, sma_series, sweep_sma,
+                         save_portfolio, save_strategies, sma_series, sweep_sma,
                          trailing_order_state, update_coin, ws_symbol)
 
 PORTFOLIO_PATH = os.environ.get('PAPER_TRADE_PORTFOLIO', 'portfolio.json')
@@ -163,6 +166,29 @@ class PaperTradeCTkApp(ctk.CTk):
 
     def save(self, portfolio):
         save_portfolio(portfolio, PORTFOLIO_PATH)
+
+    def load_saved(self, portfolio=None):
+        """Saved strategy definitions from strategies.json (beside
+        the portfolio file, or $PAPER_TRADE_STRATEGIES). A corrupt
+        file with no readable backup shows in the status bar and
+        blocks saving, so it is never silently overwritten."""
+        try:
+            saved = load_strategies(
+                portfolio if portfolio is not None else self.load(),
+                portfolio_path=PORTFOLIO_PATH)
+        except ValueError as e:
+            self._strategies_error = str(e)
+            self.set_status(f'Error: {e}', RED)
+            return []
+        self._strategies_error = None
+        return saved
+
+    def save_saved(self, saved):
+        if getattr(self, '_strategies_error', None):
+            self.set_status(f"Error: {self._strategies_error}", RED)
+            return False
+        save_strategies(saved, portfolio_path=PORTFOLIO_PATH)
+        return True
 
     # ---------- layout helpers ----------
 
@@ -825,7 +851,7 @@ class PaperTradeCTkApp(ctk.CTk):
         """Copy every Lab line, including saved strategies mid-run."""
         lines = list(self.lab_lines)
         if self.lab_running:
-            saved = ai_strategy.list_strategies(self.load())
+            saved = self.load_saved()
             if saved:
                 lines = lines + ['', f'Saved strategies ({len(saved)}):']
                 for i, record in enumerate(saved, 1):
@@ -1093,7 +1119,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 'read their API key from an environment variable.',
                 '',
                 'Saved strategies appear below after you save one.']
-            saved = ai_strategy.list_strategies(portfolio)
+            saved = self.load_saved(portfolio)
             self._refresh_saved_strategy_menu(portfolio)
             if saved and not self.lab_running:
                 lines = lines + ['', f'Saved strategies ({len(saved)}):']
@@ -1940,12 +1966,14 @@ class PaperTradeCTkApp(ctk.CTk):
             self.set_status(str(e), RED)
             return
         portfolio = self.load()
+        saved = self.load_saved(portfolio)
         try:
-            record = ai_strategy.save_strategy(portfolio, entry)
+            record = ai_strategy.save_strategy(saved, entry)
         except ValueError as e:
             self.set_status(f'Error: {e}', RED)
             return
-        self.save(portfolio)
+        if not self.save_saved(saved):
+            return
         self._refresh_saved_strategy_menu(portfolio)
         self.set_status(
             f"Saved strategy #{rank} '{record['name']}' — listed "
@@ -1956,12 +1984,11 @@ class PaperTradeCTkApp(ctk.CTk):
     # ---------- run a saved strategy (approval-gated) ----------
 
     def _refresh_saved_strategy_menu(self, portfolio=None):
-        """Sync the saved-strategy selector with portfolio.json,
+        """Sync the saved-strategy selector with strategies.json,
         keeping the current pick when it still exists."""
         if not hasattr(self, 'saved_strategy_menu'):
             return
-        saved = ai_strategy.list_strategies(
-            portfolio if portfolio is not None else self.load())
+        saved = self.load_saved(portfolio)
         labels = []
         for i, record in enumerate(saved, 1):
             coin = str(record.get('coin') or '?').upper()
@@ -2025,7 +2052,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 or self.strategy_backtesting):
             return
         portfolio = self.load()
-        saved = ai_strategy.list_strategies(portfolio)
+        saved = self.load_saved(portfolio)
         if not saved:
             self._refresh_saved_strategy_menu(portfolio)
             self.set_status(
@@ -2038,7 +2065,7 @@ class PaperTradeCTkApp(ctk.CTk):
         except (ValueError, IndexError):
             index = 1
         try:
-            record = ai_strategy.get_saved_strategy(portfolio, index)
+            record = ai_strategy.get_saved_strategy(saved, index)
         except ValueError as e:
             self.set_status(f'Error: {e}', RED)
             self._refresh_saved_strategy_menu(portfolio)
@@ -2107,7 +2134,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 or self.strategy_backtesting):
             return
         portfolio = self.load()
-        saved = ai_strategy.list_strategies(portfolio)
+        saved = self.load_saved(portfolio)
         if not saved:
             self._refresh_saved_strategy_menu(portfolio)
             self.set_status(
@@ -2120,7 +2147,7 @@ class PaperTradeCTkApp(ctk.CTk):
         except (ValueError, IndexError):
             index = 1
         try:
-            record = ai_strategy.get_saved_strategy(portfolio, index)
+            record = ai_strategy.get_saved_strategy(saved, index)
         except ValueError as e:
             self.set_status(f'Error: {e}', RED)
             self._refresh_saved_strategy_menu(portfolio)
@@ -2246,7 +2273,7 @@ class PaperTradeCTkApp(ctk.CTk):
         portfolio = self.load()
         try:
             record = ai_strategy.get_saved_strategy(
-                portfolio, payload['name'])
+                self.load_saved(portfolio), payload['name'])
         except ValueError as e:
             self.lab_lines.append(f'Error: {e}')
             self.set_status(f'Error: {e}', RED)
@@ -2387,8 +2414,10 @@ class PaperTradeCTkApp(ctk.CTk):
             if not messagebox.askyesno(
                     'Reset portfolio',
                     f'Start over with ${STARTING_CASH:,} cash?\n\n'
-                    'Holdings, history, limit orders, and alerts are '
-                    'erased. Your coin list is kept.'):
+                    'Holdings, history, limit orders, alerts, and '
+                    'live strategy runs are erased. Your coin list '
+                    'and saved strategies (strategies.json) are '
+                    'kept.'):
                 return
             portfolio = reset_portfolio(self.load())
             self.save(portfolio)

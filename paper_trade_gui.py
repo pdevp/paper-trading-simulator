@@ -26,11 +26,13 @@ from paper_trade import (CHART_RANGES, FEE_RATE, KrakenError,
                          parse_ticker_message, ws_symbol,
                          format_backtest, format_coin, format_order,
                          format_price, format_sweep, get_coins, load_portfolio,
+                         load_strategies,
                          place_alert, place_limit_order,
                          place_protective_order, process_orders_and_alerts,
                          record_value_snapshot, remove_coin, reserved_amount,
                          reserved_cash, reset_coins, reset_portfolio,
-                         resolve_coin_pair, save_portfolio, sma_series,
+                         resolve_coin_pair, save_portfolio, save_strategies,
+                         sma_series,
                          sweep_sma, trailing_order_state, update_coin)
 
 # Dark theme palette
@@ -601,6 +603,28 @@ class PaperTradeApp:
                         f"({description}).", GREEN)
         return text
 
+    def load_saved(self, portfolio=None):
+        """Saved strategy definitions from strategies.json. A corrupt
+        file with no readable backup shows in the status bar and
+        blocks saving, so it is never silently overwritten."""
+        try:
+            saved = load_strategies(
+                portfolio if portfolio is not None
+                else load_portfolio())
+        except ValueError as e:
+            self._strategies_error = str(e)
+            self.set_status(f'Error: {e}', RED)
+            return []
+        self._strategies_error = None
+        return saved
+
+    def save_saved(self, saved):
+        if getattr(self, '_strategies_error', None):
+            self.set_status(f"Error: {self._strategies_error}", RED)
+            return False
+        save_strategies(saved)
+        return True
+
     def gui_copy_lab_results(self):
         """Copy every Lab line, including saved strategies mid-run."""
         lines = list(self.listbox.get(0, tk.END)) \
@@ -608,7 +632,7 @@ class PaperTradeApp:
         if self.lab_running:
             # Saved strategies are hidden from the list while a run is
             # in progress; include them in the copied text anyway.
-            saved = ai_strategy.list_strategies(load_portfolio())
+            saved = self.load_saved()
             if saved:
                 lines = lines + ["", f"Saved strategies ({len(saved)}):"]
                 for i, record in enumerate(saved, 1):
@@ -871,7 +895,7 @@ class PaperTradeApp:
                 "read their API key from an environment variable.",
                 "",
                 "Saved strategies appear below after you save one."]
-            saved = ai_strategy.list_strategies(portfolio)
+            saved = self.load_saved(portfolio)
             self._refresh_saved_strategy_menu(portfolio)
             if saved and not self.lab_running:
                 lines = lines + ["", f"Saved strategies ({len(saved)}):"]
@@ -1367,8 +1391,10 @@ class PaperTradeApp:
             self.set_status(str(e), RED)
             return
         portfolio = load_portfolio()
-        record = ai_strategy.save_strategy(portfolio, entry)
-        save_portfolio(portfolio)
+        saved = self.load_saved(portfolio)
+        record = ai_strategy.save_strategy(saved, entry)
+        if not self.save_saved(saved):
+            return
         self._refresh_saved_strategy_menu(portfolio)
         self.set_status(
             f"Saved strategy #{rank} '{record['name']}' — listed "
@@ -1379,13 +1405,11 @@ class PaperTradeApp:
     # ---------- run a saved strategy (approval-gated) ----------
 
     def _refresh_saved_strategy_menu(self, portfolio=None):
-        """Sync the saved-strategy selector with portfolio.json,
+        """Sync the saved-strategy selector with strategies.json,
         keeping the current pick when it still exists."""
         if not hasattr(self, 'saved_strategy_menu'):
             return
-        saved = ai_strategy.list_strategies(
-            portfolio if portfolio is not None
-            else load_portfolio())
+        saved = self.load_saved(portfolio)
         labels = []
         for i, record in enumerate(saved, 1):
             coin = str(record.get('coin') or '?').upper()
@@ -1453,7 +1477,7 @@ class PaperTradeApp:
                 or self.strategy_backtesting):
             return
         portfolio = load_portfolio()
-        saved = ai_strategy.list_strategies(portfolio)
+        saved = self.load_saved(portfolio)
         if not saved:
             self._refresh_saved_strategy_menu(portfolio)
             self.set_status(
@@ -1466,7 +1490,7 @@ class PaperTradeApp:
         except (ValueError, IndexError):
             index = 1
         try:
-            record = ai_strategy.get_saved_strategy(portfolio, index)
+            record = ai_strategy.get_saved_strategy(saved, index)
         except ValueError as e:
             self.set_status(f'Error: {e}', RED)
             self._refresh_saved_strategy_menu(portfolio)
@@ -1535,7 +1559,7 @@ class PaperTradeApp:
                 or self.strategy_backtesting):
             return
         portfolio = load_portfolio()
-        saved = ai_strategy.list_strategies(portfolio)
+        saved = self.load_saved(portfolio)
         if not saved:
             self._refresh_saved_strategy_menu(portfolio)
             self.set_status(
@@ -1548,7 +1572,7 @@ class PaperTradeApp:
         except (ValueError, IndexError):
             index = 1
         try:
-            record = ai_strategy.get_saved_strategy(portfolio, index)
+            record = ai_strategy.get_saved_strategy(saved, index)
         except ValueError as e:
             self.set_status(f'Error: {e}', RED)
             self._refresh_saved_strategy_menu(portfolio)
@@ -1674,7 +1698,7 @@ class PaperTradeApp:
         portfolio = load_portfolio()
         try:
             record = ai_strategy.get_saved_strategy(
-                portfolio, payload['name'])
+                self.load_saved(portfolio), payload['name'])
         except ValueError as e:
             self.lab_lines.append(f'Error: {e}')
             self.set_status(f'Error: {e}', RED)
@@ -2114,8 +2138,9 @@ class PaperTradeApp:
         if not messagebox.askyesno(
                 "Reset portfolio",
                 f"Start over with ${STARTING_CASH:,} cash?\n\n"
-                "Holdings, history, limit orders, and alerts are erased. "
-                "Your coin list is kept."):
+                "Holdings, history, limit orders, alerts, and live "
+                "strategy runs are erased. Your coin list and saved "
+                "strategies (strategies.json) are kept."):
             return
         portfolio = reset_portfolio(load_portfolio())
         save_portfolio(portfolio)
