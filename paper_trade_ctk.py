@@ -1,0 +1,2125 @@
+"""CustomTkinter GUI for the paper-trading simulator.
+
+The full-featured GUI: everything the Tkinter GUI (paper_trade_gui.py)
+does -- live WebSocket price stream, limit/protective orders, price
+alerts, coin management, backtesting, portfolio value history, and
+the AI Strategy Lab -- with modern rounded CustomTkinter widgets and
+native selectable/copyable text in every tab. The Tkinter GUI stays
+as a no-dependency fallback; both share the same portfolio.json and
+core logic (paper_trade.py / ai_strategy.py), so you can switch
+between them freely. Trades made here are real paper trades.
+
+Install and run (from the repo folder):
+    pip install -r requirements.txt
+    python paper_trade_ctk.py
+
+Optional: set PAPER_TRADE_PORTFOLIO to use a different portfolio
+file (handy for trying it on a copy first).
+"""
+
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox
+
+try:
+    import customtkinter as ctk
+except ImportError:
+    print("CustomTkinter is not installed. Install the GUI "
+          "dependencies with:\n"
+          "    pip install -r requirements.txt\n"
+          "or just:  pip install customtkinter\n"
+          "then run:  python paper_trade_ctk.py\n"
+          "(The Tkinter GUI, paper_trade_gui.py, needs no install.)")
+    sys.exit(1)
+
+import requests
+
+try:
+    import websocket  # websocket-client, for the live price stream
+except ImportError:
+    websocket = None
+
+import ai_strategy
+from paper_trade import (CHART_RANGES, KrakenError, STARTING_CASH, WS_URL,
+                         add_coin, allocation, apply_buy, apply_sell,
+                         avg_cost, backtest_rsi, backtest_sma,
+                         build_report, cancel_order, coin_stats,
+                         default_coin, delete_alert, ema_series,
+                         export_history_csv, export_report_csv,
+                         export_xlsx, fetch_candles, fetch_ohlc,
+                         fetch_price, fetch_tickers, format_alert,
+                         format_backtest, format_coin, format_order,
+                         format_price, format_sweep, get_coins,
+                         load_portfolio, parse_ticker_message, place_alert,
+                         place_limit_order, place_protective_order,
+                         process_orders_and_alerts,
+                         record_value_snapshot, remove_coin,
+                         reserved_amount, reserved_cash, reset_coins,
+                         reset_portfolio, resolve_coin_pair,
+                         save_portfolio, sma_series, sweep_sma,
+                         trailing_order_state, update_coin, ws_symbol)
+
+PORTFOLIO_PATH = os.environ.get('PAPER_TRADE_PORTFOLIO', 'portfolio.json')
+
+# Dark theme palette (from the CustomTkinter prototype)
+CARD = '#1f232c'
+CARD_BORDER = '#2c313d'
+PANEL = '#282840'
+FG = '#e6e6f0'
+MUTED = '#9aa3b2'
+GREEN = '#4ade80'
+RED = '#f87171'
+GREEN_BTN = '#2ea043'
+RED_BTN = '#d64545'
+ACCENT = '#7c6ff0'
+ACCENT_HOVER = '#6a5fe0'
+BTN = '#2c313d'
+BTN_HOVER = '#39404f'
+SMA_COLOR = '#fbbf24'   # amber
+EMA_COLOR = '#38bdf8'   # sky
+COST_COLOR = '#f472b6'  # pink, average-cost line
+VOL_UP = '#2f7d4f'      # muted green volume bars
+VOL_DOWN = '#8a3a3a'    # muted red volume bars
+BAR_COLORS = ['#7c6ff0', '#4ade80', '#fbbf24', '#38bdf8', '#f87171',
+              '#a78bfa', '#34d399', '#fb923c', '#94a3b8', '#f472b6']
+MONO = ('Consolas', 11)
+
+# Spacing scale: one rhythm everywhere instead of ad-hoc insets.
+PAGE_PAD = 16    # window edge to cards / status bar
+CARD_PAD = 16    # card edge to its content
+GAP = 12         # between cards and major rows
+GAP_SM = 8       # between neighbouring controls
+CONTROL_H = 30   # uniform button / entry / menu height
+
+REFRESH_MS = 30_000      # REST refresh / polling fallback every 30s
+STREAM_DRAIN_MS = 250    # apply streamed ticks 4x/second
+
+TAB_NAMES = {'history': 'History', 'report': 'Report',
+             'orders': 'Orders', 'alerts': 'Alerts', 'coins': 'Coins',
+             'backtest': 'Backtest', 'value': 'Value', 'lab': 'Lab'}
+
+
+class PaperTradeCTkApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        ctk.set_appearance_mode('dark')
+        ctk.set_default_color_theme('blue')
+        self.title('Paper Trading Simulator')
+        self.geometry('1260x880')
+        # Below this the trade panel + allocation + Lab controls
+        # cannot all stay visible, so it is the honest minimum.
+        self.minsize(1120, 800)
+
+        self.prices = {}
+        self.tickers = {}
+        self.chart_range = '7D'       # label into CHART_RANGES
+        self.chart_style = 'candles'  # 'candles' or 'line'
+        self.show_sma = True
+        self.show_ema = True
+        self.show_volume = True
+        self.chart_cache = {}
+        self._chart_view = None  # geometry of last draw, for crosshair
+        self.view = 'history'
+        self.backtest_lines = []
+        self.lab_lines = []
+        self.lab_result = None
+        self.lab_queue = queue.Queue()
+        self.lab_running = False
+        self.list_items = {}     # view -> [(kind, id) or None per line]
+        self.coin_map = {}
+        self.ws_queue = queue.Queue()  # ticks from the stream thread
+        self.ws_app = None
+        self.ws_live = False
+        self.ws_symbols = set()
+        self._busy = False       # double-submit guard for actions
+        self._text_cache = {}    # view -> last text shown in its box
+        self._holding_rows = {}   # coin -> (row frame, [labels])
+        self._holdings_order = None
+        self._holdings_overflow = None  # '+N more' row frame
+        self._alloc_sig = None
+        self._donut_portfolio = None
+
+        self._build_layout()
+        self.refresh()
+        self.after(REFRESH_MS, self.auto_refresh)
+        self.start_stream()
+        self.after(STREAM_DRAIN_MS, self.drain_stream)
+
+    # ---------- portfolio file (env-overridable) ----------
+
+    def load(self):
+        return load_portfolio(PORTFOLIO_PATH)
+
+    def save(self, portfolio):
+        save_portfolio(portfolio, PORTFOLIO_PATH)
+
+    # ---------- layout helpers ----------
+
+    def _card(self, parent, **kwargs):
+        return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=12,
+                            border_width=1, border_color=CARD_BORDER,
+                            **kwargs)
+
+    def _label(self, parent, text, size=12, bold=False, color=None,
+               **kwargs):
+        return ctk.CTkLabel(
+            parent, text=text,
+            font=ctk.CTkFont(size=size,
+                             weight='bold' if bold else 'normal'),
+            text_color=color or FG, **kwargs)
+
+    def _button(self, parent, text, command, accent=False, color=None,
+                width=None, size=12):
+        return ctk.CTkButton(
+            parent, text=text, command=command, width=width or 0,
+            font=ctk.CTkFont(size=size, weight='bold'),
+            height=CONTROL_H, corner_radius=8,
+            fg_color=color or (ACCENT if accent else BTN),
+            hover_color=ACCENT_HOVER if accent else BTN_HOVER)
+
+    def _entry(self, parent, width=120, placeholder=None):
+        return ctk.CTkEntry(parent, width=width, height=CONTROL_H,
+                            corner_radius=8, fg_color=PANEL,
+                            border_color=CARD_BORDER,
+                            placeholder_text=placeholder)
+
+    def _menu(self, parent, values, command=None, width=110):
+        return ctk.CTkOptionMenu(
+            parent, values=list(values), command=command, width=width,
+            height=CONTROL_H, corner_radius=8, fg_color=BTN,
+            button_color=BTN, button_hover_color=BTN_HOVER,
+            dropdown_fg_color=CARD, font=ctk.CTkFont(size=12))
+
+    def _textbox(self, parent, view):
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(0, weight=1)
+        box = ctk.CTkTextbox(parent, font=MONO, wrap='none',
+                             fg_color='#191d25', corner_radius=8,
+                             border_spacing=8, text_color=FG)
+        box.grid(row=0, column=0, sticky='nsew', padx=GAP,
+                 pady=(GAP_SM, GAP))
+        self._bind_copy(box)
+        return box
+
+    def _bind_copy(self, box):
+        """Explicit Ctrl+A / Ctrl+C: selection if any, else all."""
+        def copy_selection(_event=None):
+            try:
+                text = box.get('sel.first', 'sel.last')
+                what = 'selected lines'
+            except tk.TclError:
+                text = box.get('1.0', 'end-1c')
+                what = 'all lines; none were selected'
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+            count = text.count('\n') + 1 if text else 0
+            self.set_status(f'Copied {count} '
+                            f'{"line" if count == 1 else "lines"} '
+                            f'to clipboard ({what}).', GREEN)
+            return 'break'
+
+        def select_all(_event=None):
+            box.tag_add('sel', '1.0', 'end-1c')
+            box.mark_set('insert', '1.0')
+            return 'break'
+
+        for seq in ('<Control-c>', '<Control-C>'):
+            box.bind(seq, copy_selection)
+        for seq in ('<Control-a>', '<Control-A>'):
+            box.bind(seq, select_all)
+
+    def _set_text(self, view, lines, items=None, scroll_bottom=False):
+        """Show lines in a tab's textbox.
+
+        Unchanged text is left alone, so live ticks never clobber
+        the user's selection or scroll position; changed text keeps
+        the scroll fraction (and selection offsets) where possible.
+        """
+        box = self.boxes[view]
+        text = '\n'.join(str(line) for line in lines)
+        if items is not None:
+            self.list_items[view] = items
+        if self._text_cache.get(view) == text:
+            return
+        self._text_cache[view] = text
+        y_first = box.yview()[0]
+        x_first = box.xview()[0]
+        try:
+            sel = (box.index('sel.first'), box.index('sel.last'))
+        except tk.TclError:
+            sel = None
+        box.delete('1.0', 'end')
+        box.insert('1.0', text)
+        if sel:
+            try:
+                box.tag_add('sel', sel[0], sel[1])
+            except tk.TclError:
+                pass
+        if scroll_bottom:
+            box.see('end')
+        else:
+            box.yview_moveto(y_first)
+            box.xview_moveto(x_first)
+
+    # ---------- layout ----------
+
+    def _build_layout(self):
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        self._build_header()
+        body = ctk.CTkFrame(self, fg_color='transparent')
+        body.grid(row=1, column=0, sticky='nsew', padx=PAGE_PAD)
+        body.grid_columnconfigure(0, weight=5)
+        body.grid_columnconfigure(1, weight=7)
+        body.grid_rowconfigure(0, weight=1)
+        self._build_left(body)
+        self._build_right(body)
+        # Status bar: message left, live/polling indicator right.
+        status_frame = ctk.CTkFrame(self, fg_color='transparent')
+        status_frame.grid(row=2, column=0, sticky='ew', padx=PAGE_PAD,
+                          pady=(GAP_SM, PAGE_PAD - 4))
+        self.status_label = self._label(status_frame, '', color=MUTED)
+        self.status_label.pack(side='left', fill='x', expand=True)
+        self.live_label = self._label(status_frame, '○ polling',
+                                      bold=True, color=MUTED)
+        self.live_label.pack(side='right')
+
+    def _build_header(self):
+        header = self._card(self)
+        header.grid(row=0, column=0, sticky='ew', padx=PAGE_PAD,
+                    pady=(GAP, GAP))
+        left = ctk.CTkFrame(header, fg_color='transparent')
+        left.pack(side='left', padx=CARD_PAD, pady=10)
+        self._label(left, 'Portfolio value', size=11,
+                    color=MUTED).pack(anchor='w')
+        value_row = ctk.CTkFrame(left, fg_color='transparent')
+        value_row.pack(anchor='w')
+        self.total_label = self._label(value_row, '$-', size=26,
+                                       bold=True)
+        self.total_label.pack(side='left')
+        self.pl_label = self._label(value_row, '', size=13, color=MUTED)
+        self.pl_label.pack(side='left', padx=(GAP, 0), pady=(8, 0))
+        right = ctk.CTkFrame(header, fg_color='transparent')
+        right.pack(side='right', padx=CARD_PAD, pady=10)
+        self.cash_label = self._label(right, '', size=12, color=MUTED)
+        self.cash_label.pack(anchor='e')
+        actions = ctk.CTkFrame(right, fg_color='transparent')
+        actions.pack(anchor='e', pady=(GAP_SM, 0))
+        self._button(actions, 'Refresh now', self.refresh).pack(
+            side='left', padx=(0, GAP_SM))
+        self._button(actions, 'Export', self.gui_export).pack(
+            side='left', padx=(0, GAP_SM))
+        self._button(actions, 'Reset', self.gui_reset,
+                     color='#5a2d2d').pack(side='left', padx=(0, GAP_SM))
+        self._button(actions, 'Manage coins',
+                     lambda: self.set_view('coins'),
+                     accent=True).pack(side='left')
+
+    def _build_left(self, body):
+        left = ctk.CTkFrame(body, fg_color='transparent')
+        self._left = left
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, GAP))
+        left.grid_columnconfigure(0, weight=1)
+        # Holdings yields spare height to Allocation (whose bars
+        # must all stay visible); overflow rows fold into a
+        # '+N more' line instead of scrolling.
+        left.grid_rowconfigure(0, weight=1, minsize=160)
+        left.grid_rowconfigure(2, weight=3, minsize=184)
+
+        # Holdings: header + clickable rows (click selects the coin).
+        holdings_card = self._card(left)
+        holdings_card.grid(row=0, column=0, sticky='nsew')
+        self._label(holdings_card, 'Holdings', size=15,
+                    bold=True).pack(anchor='w', padx=CARD_PAD,
+                                    pady=(10, 6))
+        head = ctk.CTkFrame(holdings_card, fg_color='transparent')
+        head.pack(fill='x', padx=CARD_PAD, pady=(0, 4))
+        self._holdings_cols(head, ['Coin', 'Amount', 'Price', '24h',
+                                   'Value', 'P/L'], header=True)
+        # Plain frame, not CTkScrollableFrame: rows hosted in the
+        # scrollable frame's canvas failed to paint on Windows
+        # (empty Holdings card, headers only), and rebuilding them
+        # on every price tick churned the canvas. Rows now live in
+        # a normal frame and update in place; if more coins are
+        # held than fit, the extras fold into a '+N more' line
+        # (the Report tab always lists every coin).
+        self.holdings_frame = ctk.CTkFrame(
+            holdings_card, fg_color='transparent')
+        self.holdings_frame.pack(fill='both', expand=True,
+                                 padx=CARD_PAD, pady=(0, GAP))
+        self.holdings_frame.grid_columnconfigure(0, weight=1)
+        self.holdings_frame.bind(
+            '<Configure>',
+            lambda _e: self._fit_holdings_rows())
+
+        # Trade panel: market buy/sell, limit orders, alerts,
+        # protective orders -- amount + target boxes shared.
+        trade_card = self._card(left)
+        trade_card.grid(row=1, column=0, sticky='ew', pady=GAP)
+        inner = ctk.CTkFrame(trade_card, fg_color='transparent')
+        inner.pack(fill='x', padx=CARD_PAD, pady=GAP)
+        inner.grid_columnconfigure(1, weight=1)
+        self.coin_map = get_coins(self.load())
+        self.coin_var = tk.StringVar(value=default_coin(self.coin_map))
+        self.coin_menu = self._menu(inner, list(self.coin_map),
+                                    command=self.select_coin, width=100)
+        self.coin_menu.set(self.coin_var.get())
+        self.coin_menu.grid(row=0, column=0, sticky='w')
+        self.price_label = self._label(inner, '-', size=15, bold=True,
+                                       anchor='e')
+        self.price_label.grid(row=0, column=1, sticky='e')
+        amount_row = ctk.CTkFrame(inner, fg_color='transparent')
+        amount_row.grid(row=1, column=0, columnspan=2, sticky='ew',
+                        pady=(GAP, 0))
+        self._label(amount_row, '$', size=13).pack(side='left',
+                                                   padx=(0, 4))
+        self.amount_entry = self._entry(amount_row, width=100,
+                                        placeholder='Amount')
+        self.amount_entry.pack(side='left', padx=(0, GAP))
+        self._label(amount_row, 'Quick:', color=MUTED).pack(
+            side='left', padx=(0, GAP_SM))
+        for i, dollars in enumerate((25, 100, 500, 1000)):
+            self._button(amount_row, f'${dollars}',
+                         lambda d=dollars: self.set_amount(d),
+                         width=52).pack(
+                             side='left',
+                             padx=(0, GAP_SM if i < 3 else 0))
+        action_row = ctk.CTkFrame(inner, fg_color='transparent')
+        action_row.grid(row=2, column=0, columnspan=2, sticky='ew',
+                        pady=(GAP, 0))
+        action_row.grid_columnconfigure(0, weight=1)
+        action_row.grid_columnconfigure(1, weight=1)
+        self.buy_btn = ctk.CTkButton(
+            action_row, text='Buy', command=self.buy, height=36,
+            corner_radius=8,
+            font=ctk.CTkFont(size=14, weight='bold'),
+            fg_color=GREEN_BTN, hover_color='#26803a')
+        self.buy_btn.grid(row=0, column=0, sticky='ew', padx=(0, 4))
+        self.sell_btn = ctk.CTkButton(
+            action_row, text='Sell', command=self.sell, height=36,
+            corner_radius=8,
+            font=ctk.CTkFont(size=14, weight='bold'),
+            fg_color=RED_BTN, hover_color='#b53a3a')
+        self.sell_btn.grid(row=0, column=1, sticky='ew', padx=(4, 0))
+        self._label(inner, 'Limit & protective orders, price alerts',
+                    size=11, bold=True, color=MUTED).grid(
+                        row=3, column=0, columnspan=2, sticky='w',
+                        pady=(GAP, 6))
+        target_row = ctk.CTkFrame(inner, fg_color='transparent')
+        target_row.grid(row=4, column=0, columnspan=2, sticky='ew')
+        self._label(target_row, 'Target $').pack(side='left',
+                                                 padx=(0, GAP_SM))
+        self.target_entry = self._entry(target_row, width=130,
+                                        placeholder='Price (Trail %: %)')
+        self.target_entry.pack(side='left')
+        self._label(target_row,
+                    'Limit/alerts use price; Trail % uses % drop',
+                    size=10, color=MUTED).pack(side='left',
+                                               padx=(GAP, 0))
+        limit_row = ctk.CTkFrame(inner, fg_color='transparent')
+        limit_row.grid(row=5, column=0, columnspan=2, sticky='ew',
+                       pady=(GAP, 0))
+        for col in range(4):
+            limit_row.grid_columnconfigure(col, weight=1)
+        for col, (text, command) in enumerate([
+                ('Limit Buy', lambda: self.limit_order('buy')),
+                ('Limit Sell', lambda: self.limit_order('sell')),
+                ('Alert Above', lambda: self.price_alert('above')),
+                ('Alert Below', lambda: self.price_alert('below'))]):
+            self._button(limit_row, text, command).grid(
+                row=0, column=col, sticky='ew',
+                padx=(0 if col == 0 else 4, 0 if col == 3 else 4))
+        protective_row = ctk.CTkFrame(inner, fg_color='transparent')
+        protective_row.grid(row=6, column=0, columnspan=2, sticky='ew',
+                            pady=(GAP_SM, 0))
+        for col in range(3):
+            protective_row.grid_columnconfigure(col, weight=1)
+        for col, (text, kind) in enumerate([
+                ('Stop Loss', 'stop_loss'),
+                ('Take Profit', 'take_profit'),
+                ('Trail %', 'trailing_stop')]):
+            self._button(
+                protective_row, text,
+                lambda kind=kind: self.protective_order(kind)).grid(
+                    row=0, column=col, sticky='ew',
+                    padx=(0 if col == 0 else 4, 0 if col == 2 else 4))
+
+        # Allocation bars (the Tkinter GUI's donut, as bars).
+        alloc_card = self._card(left)
+        alloc_card.grid(row=2, column=0, sticky='nsew')
+        alloc_head = ctk.CTkFrame(alloc_card, fg_color='transparent')
+        alloc_head.pack(fill='x', padx=CARD_PAD, pady=(10, 6))
+        self._label(alloc_head, 'Allocation', size=15,
+                    bold=True).pack(side='left')
+        # Total rides in the title row so it can never clip below
+        # the bars at small window heights.
+        self.alloc_total_label = self._label(
+            alloc_head, '', size=11, bold=True, color=MUTED)
+        self.alloc_total_label.pack(side='right', pady=(4, 0))
+        self.alloc_frame = ctk.CTkFrame(alloc_card,
+                                        fg_color='transparent')
+        self.alloc_frame.pack(fill='both', expand=True, padx=CARD_PAD,
+                              pady=(0, GAP))
+        self.alloc_frame.grid_columnconfigure(0, minsize=40)
+        self.alloc_frame.grid_columnconfigure(1, weight=1)
+        self.alloc_frame.grid_columnconfigure(2, minsize=92)
+
+    _HOLDING_WIDTHS = [40, 88, 78, 50, 70, 68]
+
+    def _holdings_cols(self, parent, values, header=False, color=None):
+        labels = []
+        for col, (value, width) in enumerate(
+                zip(values, self._HOLDING_WIDTHS)):
+            parent.grid_columnconfigure(col, minsize=width,
+                                        weight=1 if col == 1 else 0)
+            label = self._label(
+                parent, value, size=11 if header else 12,
+                bold=header,
+                color=MUTED if header else (color or FG),
+                anchor='w' if col == 0 else 'e')
+            label.grid(row=0, column=col, sticky='ew',
+                       padx=(4, 4), pady=2)
+            labels.append(label)
+        return labels
+
+    def _build_right(self, body):
+        right = ctk.CTkFrame(body, fg_color='transparent')
+        right.grid(row=0, column=1, sticky='nsew')
+        right.grid_columnconfigure(0, weight=1)
+        right.grid_rowconfigure(0, weight=3)
+        right.grid_rowconfigure(1, weight=2)
+
+        # Price chart card: ranges, Line/Candles, indicator toggles.
+        chart_card = self._card(right)
+        chart_card.grid(row=0, column=0, sticky='nsew')
+        chart_card.grid_columnconfigure(0, weight=1)
+        chart_card.grid_rowconfigure(1, weight=1)
+        controls = ctk.CTkFrame(chart_card, fg_color='transparent')
+        controls.grid(row=0, column=0, sticky='ew', padx=CARD_PAD,
+                      pady=(10, 6))
+        self.chart_title = self._label(controls, 'Price chart', size=15,
+                                       bold=True)
+        self.chart_title.pack(side='left')
+        self.range_switch = ctk.CTkSegmentedButton(
+            controls, values=list(CHART_RANGES),
+            command=self.set_range, selected_color=ACCENT,
+            selected_hover_color=ACCENT_HOVER,
+            unselected_color=BTN, unselected_hover_color=BTN_HOVER,
+            height=CONTROL_H, corner_radius=8)
+        self.range_switch.set(self.chart_range)
+        self.range_switch.pack(side='right', padx=(GAP_SM, 0))
+        self.style_switch = ctk.CTkSegmentedButton(
+            controls, values=['Candles', 'Line'],
+            command=lambda s: self.set_style(s.lower()),
+            selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+            unselected_color=BTN, unselected_hover_color=BTN_HOVER,
+            height=CONTROL_H, corner_radius=8)
+        self.style_switch.set('Candles')
+        self.style_switch.pack(side='right')
+        indicator_row = ctk.CTkFrame(chart_card, fg_color='transparent')
+        indicator_row.grid(row=2, column=0, sticky='ew', padx=CARD_PAD,
+                           pady=(GAP_SM, GAP))
+        self._label(indicator_row, 'Indicators:', size=11,
+                    color=MUTED).pack(side='left', padx=(0, GAP))
+        self.sma_var = tk.BooleanVar(value=True)
+        self.ema_var = tk.BooleanVar(value=True)
+        self.volume_var = tk.BooleanVar(value=True)
+        for var, text in [(self.sma_var, 'SMA 20'),
+                          (self.ema_var, 'EMA 50'),
+                          (self.volume_var, 'Volume')]:
+            ctk.CTkCheckBox(
+                indicator_row, text=text, variable=var,
+                command=self._indicators_changed, fg_color=ACCENT,
+                hover_color=ACCENT_HOVER, checkbox_width=20,
+                checkbox_height=20,
+                font=ctk.CTkFont(size=12)).pack(side='left',
+                                                padx=(0, CARD_PAD))
+        self.chart = tk.Canvas(chart_card, bg=CARD,
+                               highlightthickness=0)
+        self.chart.grid(row=1, column=0, sticky='nsew', padx=GAP,
+                        pady=0)
+        self.chart.bind('<Configure>', lambda _e: self.draw_chart())
+        self.chart.bind('<Motion>', self.chart_crosshair)
+        self.chart.bind('<Leave>',
+                        lambda _e: self.chart.delete('crosshair'))
+
+        # Tabbed lists. Every tab is a copyable textbox (Value is a
+        # chart canvas); Coins/Backtest/Lab carry their forms on top.
+        self.tabs = ctk.CTkTabview(
+            right, fg_color=CARD, corner_radius=12, border_width=1,
+            border_color=CARD_BORDER, segmented_button_fg_color=BTN,
+            segmented_button_selected_color=ACCENT,
+            segmented_button_selected_hover_color=ACCENT_HOVER,
+            segmented_button_unselected_color=BTN,
+            segmented_button_unselected_hover_color=BTN_HOVER,
+            command=self._tab_changed)
+        self.tabs.grid(row=1, column=0, sticky='nsew', pady=(GAP, 0))
+        for name in TAB_NAMES.values():
+            self.tabs.add(name)
+        self.boxes = {}
+        for view in ('history', 'report'):
+            self.boxes[view] = self._textbox(
+                self.tabs.tab(TAB_NAMES[view]), view)
+        self.boxes['orders'] = self._action_tab(
+            'orders', 'Double-click an order to cancel it '
+                      '(reserved funds return).')
+        self.boxes['alerts'] = self._action_tab(
+            'alerts', 'Double-click an alert to delete it.')
+        self._build_coins_tab(self.tabs.tab('Coins'))
+        self._build_backtest_tab(self.tabs.tab('Backtest'))
+        value_tab = self.tabs.tab('Value')
+        value_tab.grid_columnconfigure(0, weight=1)
+        value_tab.grid_rowconfigure(0, weight=1)
+        self.value_canvas = tk.Canvas(value_tab, bg=CARD,
+                                      highlightthickness=0)
+        self.value_canvas.grid(row=0, column=0, sticky='nsew',
+                               padx=GAP, pady=(GAP_SM, GAP))
+        self.value_canvas.bind('<Configure>',
+                               lambda _e: self.draw_value_chart())
+        self._build_lab_tab(self.tabs.tab('Lab'))
+        self.tabs.set('History')
+
+    def _action_tab(self, view, hint):
+        tab = self.tabs.tab(TAB_NAMES[view])
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+        self._label(tab, hint, size=11, color=MUTED).grid(
+            row=0, column=0, sticky='w', padx=GAP,
+            pady=(GAP_SM, 0))
+        box = ctk.CTkTextbox(tab, font=MONO, wrap='none',
+                             fg_color='#191d25', corner_radius=8,
+                             border_spacing=8, text_color=FG)
+        box.grid(row=1, column=0, sticky='nsew', padx=GAP,
+                 pady=(GAP_SM, GAP))
+        self._bind_copy(box)
+        box.bind('<Double-Button-1>',
+                 lambda e, v=view: self.on_box_double_click(v, e))
+        return box
+
+    def _build_coins_tab(self, tab):
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+        form = ctk.CTkFrame(tab, fg_color='transparent')
+        form.grid(row=0, column=0, sticky='ew', padx=GAP,
+                  pady=(GAP_SM, 2))
+        self._label(form, 'Symbol').pack(side='left', padx=(0, 6))
+        self.coin_symbol_entry = self._entry(form, width=76)
+        self.coin_symbol_entry.pack(side='left', padx=(0, GAP))
+        self._label(form, 'Pair').pack(side='left', padx=(0, 6))
+        self.coin_pair_entry = self._entry(
+            form, width=110, placeholder='SYMBOLUSD')
+        self.coin_pair_entry.pack(side='left', padx=(0, GAP))
+        for text, command in [('Add', self.gui_add_coin),
+                              ('Update', self.gui_update_coin),
+                              ('Remove', self.gui_remove_coin),
+                              ('Reset', self.gui_reset_coins)]:
+            self._button(form, text, command).pack(
+                side='left', padx=(0, GAP_SM))
+        self._label(form, 'Click a coin to fill the form.',
+                    size=10, color=MUTED).pack(side='left',
+                                               padx=(4, 0))
+        box = ctk.CTkTextbox(tab, font=MONO, wrap='none',
+                             fg_color='#191d25', corner_radius=8,
+                             border_spacing=8, text_color=FG)
+        box.grid(row=1, column=0, sticky='nsew', padx=GAP,
+                 pady=(GAP_SM, GAP))
+        self._bind_copy(box)
+        box.bind('<ButtonRelease-1>', self.on_coins_click)
+        self.boxes['coins'] = box
+
+    def _build_backtest_tab(self, tab):
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+        form = ctk.CTkFrame(tab, fg_color='transparent')
+        form.grid(row=0, column=0, sticky='ew', padx=GAP,
+                  pady=(GAP_SM, 2))
+        self._label(form, 'Backtest (selected coin):').pack(
+            side='left', padx=(0, 8))
+        self._label(form, 'Fast (h)').pack(side='left', padx=(0, 6))
+        self.bt_fast_entry = self._entry(form, width=60)
+        self.bt_fast_entry.insert(0, '24')
+        self.bt_fast_entry.pack(side='left', padx=(0, GAP))
+        self._label(form, 'Slow (h)').pack(side='left', padx=(0, 6))
+        self.bt_slow_entry = self._entry(form, width=60)
+        self.bt_slow_entry.insert(0, '168')
+        self.bt_slow_entry.pack(side='left', padx=(0, GAP))
+        self._button(form, 'Run SMA', self.gui_backtest,
+                     accent=True).pack(side='left', padx=(0, GAP_SM))
+        self._button(form, 'RSI', self.gui_backtest_rsi).pack(
+            side='left', padx=(0, GAP_SM))
+        self._button(form, 'Sweep', self.gui_backtest_sweep).pack(
+            side='left')
+        box = ctk.CTkTextbox(tab, font=MONO, wrap='none',
+                             fg_color='#191d25', corner_radius=8,
+                             border_spacing=8, text_color=FG)
+        box.grid(row=1, column=0, sticky='nsew', padx=GAP,
+                 pady=(GAP_SM, GAP))
+        self._bind_copy(box)
+        self.boxes['backtest'] = box
+
+    def _build_lab_tab(self, tab):
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+        form = ctk.CTkFrame(tab, fg_color='transparent')
+        form.grid(row=0, column=0, sticky='ew', padx=GAP,
+                  pady=(GAP_SM, 2))
+        form.grid_columnconfigure(0, weight=1)
+        self._label(form, 'AI Strategy Lab — goal for the '
+                          'selected coin:', bold=True).grid(
+                              row=0, column=0, columnspan=8, sticky='w')
+        self.lab_goal_entry = self._entry(form, width=400)
+        self.lab_goal_entry.insert(
+            0, 'Beat buy-and-hold with lower drawdown, '
+               'at most a few trades a week')
+        self.lab_goal_entry.grid(row=1, column=0, columnspan=8,
+                                 sticky='ew', pady=(6, GAP_SM))
+        row = ctk.CTkFrame(form, fg_color='transparent')
+        row.grid(row=2, column=0, columnspan=8, sticky='ew')
+        self._label(row, 'Backend').pack(side='left', padx=(0, 6))
+        self.lab_backend_menu = self._menu(
+            row, [ai_strategy.BACKEND_LABELS[b]
+                  for b in ai_strategy.BACKENDS], width=140)
+        self.lab_backend_menu.set(ai_strategy.BACKEND_LABELS['ollama'])
+        self.lab_backend_menu.pack(side='left', padx=(0, GAP))
+        self._label(row, 'Rounds').pack(side='left', padx=(0, 6))
+        self.lab_rounds_menu = self._menu(
+            row, ['1', '2', '3', '4', '5'], width=60)
+        self.lab_rounds_menu.set('3')
+        self.lab_rounds_menu.pack(side='left', padx=(0, GAP))
+        self._label(row, 'Candles').pack(side='left', padx=(0, 6))
+        # Hourly = ~30 days of candles; Daily = ~2 years.
+        self.lab_interval_menu = self._menu(
+            row, ['Hourly', 'Daily'], width=92)
+        self.lab_interval_menu.set('Hourly')
+        self.lab_interval_menu.pack(side='left', padx=(0, GAP_SM))
+        self._label(row, '(~30d / ~2y)', size=10,
+                    color=MUTED).pack(side='left')
+        btn_row = ctk.CTkFrame(form, fg_color='transparent')
+        btn_row.grid(row=3, column=0, columnspan=8, sticky='ew',
+                     pady=(GAP_SM, 0))
+        self.lab_run_btn = self._button(btn_row, 'Run Lab',
+                                        self.gui_run_lab, accent=True)
+        self.lab_run_btn.pack(side='left', padx=(0, GAP_SM))
+        # Save any leaderboard rank, not just #1: the best
+        # generalizer (multi-coin median) often sits lower.
+        self._label(btn_row, 'Save rank #').pack(side='left',
+                                                 padx=(0, 6))
+        self.lab_rank_var = tk.StringVar(value='1')
+        self.lab_rank_entry = self._entry(btn_row, width=52)
+        self.lab_rank_entry.configure(textvariable=self.lab_rank_var,
+                                      state='disabled')
+        self.lab_rank_entry.pack(side='left', padx=(0, GAP_SM))
+        self.lab_save_btn = self._button(
+            btn_row, 'Save strategy #1', self.gui_save_rank_strategy)
+        self.lab_save_btn.configure(state='disabled')
+        self.lab_save_btn.pack(side='left', padx=(0, GAP_SM))
+        self.lab_rank_var.trace_add(
+            'write', lambda *_a: self._lab_rank_changed())
+        self._button(btn_row, 'Copy results',
+                     self.gui_copy_lab_results).pack(side='left')
+        # Multi-coin generalization check, on by default.
+        self.lab_multi_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            btn_row, text='Multi-coin check',
+            variable=self.lab_multi_var, fg_color=ACCENT,
+            hover_color=ACCENT_HOVER, checkbox_width=20,
+            checkbox_height=20,
+            font=ctk.CTkFont(size=12)).pack(side='left',
+                                            padx=(CARD_PAD, 0))
+        box = ctk.CTkTextbox(tab, font=MONO, wrap='none',
+                             fg_color='#191d25', corner_radius=8,
+                             border_spacing=8, text_color=FG)
+        box.grid(row=1, column=0, sticky='nsew', padx=GAP,
+                 pady=(GAP_SM, GAP))
+        self._bind_copy(box)
+        self.boxes['lab'] = box
+
+    # ---------- helpers ----------
+
+    def set_status(self, text, color=MUTED):
+        self.status_label.configure(text=text, text_color=color)
+
+    def set_amount(self, dollars):
+        self.amount_entry.delete(0, 'end')
+        self.amount_entry.insert(0, str(dollars))
+
+    def _tab_changed(self):
+        name = self.tabs.get()
+        for view, tab_name in TAB_NAMES.items():
+            if tab_name == name:
+                self.view = view
+                break
+        self.show_list(self.load())
+
+    def set_view(self, view):
+        self.view = view
+        self.tabs.set(TAB_NAMES[view])
+        self.show_list(self.load())
+
+    def select_coin(self, coin):
+        self.coin_var.set(coin)
+        self.coin_menu.set(coin)
+        self.show_selected_price()
+        self.draw_chart()
+
+    def show_selected_price(self):
+        coin = self.coin_var.get()
+        if coin in self.tickers:
+            t = self.tickers[coin]
+            arrow = '▲' if t['change_pct'] >= 0 else '▼'
+            self.price_label.configure(
+                text=f"{format_price(t['price'])} "
+                     f"{arrow}{t['change_pct']:+.2f}%",
+                text_color=GREEN if t['change_pct'] >= 0 else RED)
+        elif coin in self.prices:
+            self.price_label.configure(
+                text=format_price(self.prices[coin]), text_color=FG)
+        else:
+            self.price_label.configure(text='-', text_color=FG)
+
+    def gui_copy_lab_results(self):
+        """Copy every Lab line, including saved strategies mid-run."""
+        lines = list(self.lab_lines)
+        if self.lab_running:
+            saved = ai_strategy.list_strategies(self.load())
+            if saved:
+                lines = lines + ['', f'Saved strategies ({len(saved)}):']
+                for i, record in enumerate(saved, 1):
+                    interval = record.get('interval') or 'hourly'
+                    lines.append(f"  {i}. {record['name']} "
+                                 f"({interval})")
+                    lines.append(f"     {record.get('description', '')}")
+        text = '\n'.join(str(line) for line in lines)
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update_idletasks()
+        self.set_status(f'Copied {len(lines)} lines to clipboard '
+                        f'(all Lab results).', GREEN)
+        return text
+
+    # ---------- display ----------
+
+    def show_portfolio(self, portfolio):
+        # Holdings show total coin owned: available + reserved.
+        holdings = {}
+        for coin in get_coins(portfolio):
+            amount = (portfolio['holdings'].get(coin, 0)
+                      + reserved_amount(portfolio, coin))
+            if amount > 0:
+                holdings[coin] = amount
+        cash_reserved = reserved_cash(portfolio)
+        cash_text = f"Cash: ${portfolio['cash']:,.2f}"
+        if cash_reserved:
+            cash_text += (f"  (+ ${cash_reserved:,.2f} reserved "
+                          f"in limit orders)")
+        self.cash_label.configure(text=cash_text)
+        total = portfolio['cash'] + cash_reserved
+        complete = True
+        stats = coin_stats(portfolio)
+        rows = []
+        for coin in sorted(holdings):
+            amount = holdings[coin]
+            if coin in self.prices:
+                price = self.prices[coin]
+                value = amount * price
+                total += value
+                change = self.tickers.get(coin, {}).get('change_pct')
+                change_text = (f'{change:+.2f}%'
+                               if change is not None else '-')
+                entry = stats.get(coin, {'in': 0.0, 'out': 0.0})
+                net = entry['out'] + value - entry['in']
+                pl_text = f"{'+' if net >= 0 else '-'}${abs(net):,.2f}"
+                rows.append((coin, f'{amount:.8f}', format_price(price),
+                             change_text, f'${value:,.2f}', pl_text,
+                             GREEN if net >= 0 else RED))
+            else:
+                complete = False
+                rows.append((coin, f'{amount:.8f}', '-', '-', '-', '-',
+                             FG))
+        if not rows:
+            rows = [('No coins held', '', '', '', '', '', MUTED)]
+        self._show_holdings(rows)
+        if complete:
+            profit = total - STARTING_CASH
+            percent = profit / STARTING_CASH * 100
+            self.total_label.configure(text=f'${total:,.2f}')
+            sign = '+' if profit >= 0 else '-'
+            self.pl_label.configure(
+                text=f'{sign}${abs(profit):,.2f} ({percent:+.2f}%) '
+                     f'all time',
+                text_color=GREEN if profit >= 0 else RED)
+        else:
+            self.total_label.configure(text='$-')
+            self.pl_label.configure(text='prices unavailable',
+                                    text_color=MUTED)
+        self.show_selected_price()
+        self._donut_portfolio = portfolio
+        self.draw_allocation()
+        self.show_list(portfolio)
+
+    def _show_holdings(self, rows):
+        """Show holding rows, updating labels in place.
+
+        Row widgets are rebuilt only when the set of held coins
+        changes; a price tick just rewrites the label texts, so
+        rows never flicker, duplicate, or churn the layout.
+        """
+        order = tuple(row[0] for row in rows)
+        if order != self._holdings_order:
+            self._holdings_order = order
+            for child in self.holdings_frame.winfo_children():
+                child.destroy()
+            self._holding_rows = {}
+            for i, row in enumerate(rows):
+                coin, color = row[0], row[6]
+                frame = ctk.CTkFrame(
+                    self.holdings_frame,
+                    fg_color=PANEL if i % 2 else 'transparent',
+                    corner_radius=6)
+                frame.grid(row=i, column=0, sticky='ew', pady=2)
+                labels = self._holdings_cols(
+                    frame, list(row[:6]), color=color)
+                self._holding_rows[coin] = (frame, labels)
+                if coin in self.coin_map:
+                    for widget in [frame] + labels:
+                        widget.bind(
+                            '<Button-1>',
+                            lambda _e, c=coin: self.select_coin(c))
+            overflow = ctk.CTkFrame(self.holdings_frame,
+                                    fg_color='transparent')
+            self._label(overflow, '', color=MUTED).pack(
+                anchor='w', padx=4, pady=2)
+            self._holdings_overflow = overflow
+            self._fit_holdings_rows()
+            # Layout may still be settling (first paint, coin set
+            # just changed); refit once sizes are final.
+            self.after_idle(self._fit_holdings_rows)
+            return
+        for row in rows:
+            _frame, labels = self._holding_rows[row[0]]
+            for label, value in zip(labels, row[:6]):
+                if label.cget('text') != value:
+                    label.configure(text=value)
+            if labels[0].cget('text_color') != row[6]:
+                for label in labels:
+                    label.configure(text_color=row[6])
+
+    def _fit_holdings_rows(self):
+        """Fold rows that don't fit into a '+N more' line.
+
+        Runs on rebuild and whenever the holdings frame resizes,
+        so maximizing the window reveals folded rows again.
+        """
+        if not self._holding_rows:
+            return
+        height = self.holdings_frame.winfo_height()
+        frames = [self._holding_rows[coin][0]
+                  for coin in self._holdings_order]
+        if height <= 1:  # not laid out yet; Configure will refit
+            return
+        row_h = frames[0].winfo_reqheight() + 4  # + grid pady
+        # Reserve room for up to 4 rows in the left column's grid,
+        # or folding would shrink the card's requested height and
+        # it could never grow back to show any rows.
+        card = self.holdings_frame.master
+        overhead = card.winfo_height() - height
+        if overhead > 0:
+            # With many coins held, Holdings needs the spare
+            # height more than Allocation does.
+            many = len(frames) > 4
+            self._left.grid_rowconfigure(
+                0, weight=3 if many else 1,
+                minsize=overhead + min(len(frames), 4) * row_h)
+            self._left.grid_rowconfigure(2, weight=1 if many else 3)
+        capacity = max(1, height // max(1, row_h))
+        if len(frames) <= capacity:
+            for i, frame in enumerate(frames):
+                frame.grid(row=i, column=0, sticky='ew', pady=2)
+            self._holdings_overflow.grid_remove()
+            return
+        shown = max(0, capacity - 1)  # last line is the overflow
+        for i, frame in enumerate(frames):
+            if i < shown:
+                frame.grid(row=i, column=0, sticky='ew', pady=2)
+            else:
+                frame.grid_remove()
+        hidden = len(frames) - shown
+        label = self._holdings_overflow.winfo_children()[0]
+        label.configure(
+            text=f'+{hidden} more held — see the Report tab')
+        self._holdings_overflow.grid(row=shown, column=0,
+                                      sticky='ew', pady=2)
+
+    def draw_allocation(self):
+        portfolio = self._donut_portfolio or self.load()
+        slices = allocation(portfolio, self.prices)
+        sig = tuple((label, round(value), round(percent, 1))
+                    for label, value, percent in slices)
+        if sig == self._alloc_sig:
+            return
+        self._alloc_sig = sig
+        for child in self.alloc_frame.winfo_children():
+            child.destroy()
+        if not slices:
+            self.alloc_total_label.configure(text='')
+            self._label(self.alloc_frame, 'No allocation yet.',
+                        color=MUTED).grid(row=0, column=0, sticky='w')
+            return
+        for i, (label, value, percent) in enumerate(slices):
+            color = BAR_COLORS[i % len(BAR_COLORS)]
+            self._label(self.alloc_frame, label, size=11,
+                        bold=True).grid(row=i, column=0, sticky='w',
+                                        padx=(0, GAP), pady=1)
+            bar = ctk.CTkProgressBar(
+                self.alloc_frame, height=12, corner_radius=6,
+                fg_color=BTN, progress_color=color)
+            bar.set(max(0.0, min(1.0, percent / 100)))
+            bar.grid(row=i, column=1, sticky='ew', pady=1)
+            self._label(self.alloc_frame,
+                        f'{percent:5.1f}%  ${value:,.0f}', size=11,
+                        color=MUTED, anchor='e').grid(
+                            row=i, column=2, sticky='e',
+                            padx=(GAP, 0), pady=1)
+        total = sum(value for _l, value, _p in slices)
+        self.alloc_total_label.configure(text=f'Total ${total:,.2f}')
+
+    def show_list(self, portfolio):
+        """Render the current tab's lines (copyable textbox)."""
+        view = self.view
+        if view == 'value':
+            self.draw_value_chart(portfolio)
+            return
+        lines, items, bottom = [], [], False
+        if view == 'report':
+            prices = {c: self.prices[c] for c in get_coins(portfolio)
+                      if c in self.prices}
+            lines = build_report(portfolio, prices)
+            items = [None] * len(lines)
+        elif view == 'orders':
+            orders = portfolio.get('orders', [])
+            if not orders:
+                lines = ['No orders yet. Set an amount and target, '
+                         'then click Limit Buy/Sell, Stop Loss, '
+                         'Take Profit, or Trail %.']
+                items = [None]
+            else:
+                lines = [format_order(o) for o in orders]
+                items = [('order', o['id']) for o in orders]
+                bottom = True
+        elif view == 'alerts':
+            alerts = portfolio.get('alerts', [])
+            if not alerts:
+                lines = ['No price alerts yet. Set a target price '
+                         'and click Alert Above/Below.']
+                items = [None]
+            else:
+                lines = [format_alert(a) for a in alerts]
+                items = [('alert', a['id']) for a in alerts]
+                bottom = True
+        elif view == 'backtest':
+            lines = self.backtest_lines or [
+                'Pick a coin in the trade panel, then:',
+                'Run SMA: all-in when the fast average is above '
+                'the slow,',
+                'sell when it drops below (set fast/slow hours first).',
+                'RSI: buy when RSI < 30, sell when RSI > 70.',
+                'Sweep: rank every fast/slow SMA combination.',
+                'All compared against buy & hold, fees included, with',
+                'max drawdown and Sharpe ratio.']
+            items = [None] * len(lines)
+        elif view == 'lab':
+            lines = list(self.lab_lines) or [
+                'The AI proposes rule strategies (never code); the app',
+                'backtests each on the first 70% of candles and',
+                'validates the top 5 traded on the held-out 30% —',
+                'strategies that only worked in-sample get an',
+                'overfit warning. Each round reports how many',
+                'proposals were accepted/rejected, and why. The',
+                'multi-coin check also tests the top strategies',
+                "on 5 other coins' held-out data.",
+                '',
+                'Candles: Hourly = ~30 days; Daily = ~2 years',
+                '(several market regimes — the sterner test).',
+                '',
+                'Pick a coin in the trade panel, write a goal, '
+                'choose a',
+                'backend, and click Run Lab. Ollama runs locally',
+                '(ollama pull qwen3.5:4b once); '
+                'Cloudflare/EXAONE/Gemini',
+                'read their API key from an environment variable.',
+                '',
+                'Saved strategies appear below after you save one.']
+            saved = ai_strategy.list_strategies(portfolio)
+            if saved and not self.lab_running:
+                lines = lines + ['', f'Saved strategies ({len(saved)}):']
+                for i, record in enumerate(saved, 1):
+                    stats = []
+                    if record.get('coin'):
+                        stats.append(record['coin'])
+                    # Pre-daily-mode saves have no interval: hourly.
+                    stats.append(record.get('interval') or 'hourly')
+                    if record.get('out_of_sample_pct') is not None:
+                        stats.append(
+                            f"out-of-sample "
+                            f"{record['out_of_sample_pct']:+.2f}%")
+                    if record.get('overfit'):
+                        stats.append('⚠ overfit?')
+                    multi_text = ai_strategy.format_multi_summary_short(
+                        record.get('multi_coin'))
+                    if multi_text:
+                        stats.append(multi_text)
+                    suffix = f"  ({', '.join(stats)})" if stats else ''
+                    lines.append(f"  {i}. {record['name']}{suffix}")
+                    lines.append(f"     {record.get('description', '')}")
+            items = [None] * len(lines)
+            bottom = True
+        elif view == 'coins':
+            for symbol, (pair, key) in get_coins(portfolio).items():
+                held = portfolio['holdings'].get(symbol, 0)
+                held_text = f'  (holding {held:.8f})' if held > 0 else ''
+                lines.append(format_coin(symbol, pair, key) + held_text)
+                items.append(('coin', symbol))
+        else:  # history
+            history = portfolio.get('history', [])
+            if not history:
+                lines, items = ['No trades yet.'], [None]
+            else:
+                for trade in history:
+                    coin = trade.get('coin', 'BTC')
+                    amount = trade.get('amount', trade.get('btc', 0))
+                    fee = trade.get('fee', 0)
+                    fee_text = f'  (fee ${fee:,.2f})' if fee else ''
+                    source = trade.get('source', 'market')
+                    source_text = (f'  [{source}]'
+                                   if source != 'market' else '')
+                    lines.append(
+                        f"{trade['time']}  {trade['type'].upper():4}  "
+                        f"${trade['dollars']:,.2f}  {amount:.8f} {coin} "
+                        f"@ {format_price(trade['price'])}"
+                        f'{fee_text}{source_text}')
+                    items.append(None)
+                bottom = True
+        # Only follow the bottom when already there (or text is new
+        # to this tab), so reading/copying earlier lines is safe.
+        box = self.boxes[view]
+        was_at_bottom = box.yview()[1] >= 0.999
+        self._set_text(view, lines, items,
+                       scroll_bottom=bottom and was_at_bottom)
+
+    def _line_index(self, box, event):
+        try:
+            return int(box.index(f'@{event.x},{event.y}').split('.')[0]) - 1
+        except (tk.TclError, ValueError, AttributeError):
+            return None
+
+    def on_box_double_click(self, view, event):
+        """Double-click a pending order to cancel, alert to delete."""
+        index = self._line_index(self.boxes[view], event)
+        items = self.list_items.get(view, [])
+        if index is None or index >= len(items) or not items[index]:
+            return
+        kind, item_id = items[index]
+        portfolio = self.load()
+        try:
+            if kind == 'order':
+                cancel_order(portfolio, item_id)
+                message = (f'Cancelled order #{item_id}; '
+                           f'reserved funds returned.')
+            else:
+                delete_alert(portfolio, item_id)
+                message = f'Deleted price alert #{item_id}.'
+        except ValueError as e:
+            self.set_status(f'Error: {e}', RED)
+            return
+        self.save(portfolio)
+        self.show_portfolio(portfolio)
+        self.set_status(message, GREEN)
+
+    def on_coins_click(self, event):
+        """Clicking a coin fills the management form (not when the
+        click is part of selecting text to copy)."""
+        box = self.boxes['coins']
+        try:
+            selected = box.get('sel.first', 'sel.last')
+        except tk.TclError:
+            selected = ''
+        if len(selected) > 2:
+            return
+        index = self._line_index(box, event)
+        items = self.list_items.get('coins', [])
+        if index is None or index >= len(items) or not items[index]:
+            return
+        kind, symbol = items[index]
+        if kind != 'coin':
+            return
+        coin_map = get_coins(self.load())
+        if symbol in coin_map:
+            self.coin_symbol_entry.delete(0, 'end')
+            self.coin_symbol_entry.insert(0, symbol)
+            self.coin_pair_entry.delete(0, 'end')
+            self.coin_pair_entry.insert(0, coin_map[symbol][0])
+
+    # ---------- refresh / stream ----------
+
+    def refresh(self):
+        self.chart_cache.clear()
+        portfolio = self.load()
+        events = []
+        try:
+            self.coin_map = get_coins(portfolio)
+            if self.coin_var.get() not in self.coin_map:
+                self.select_coin(default_coin(self.coin_map))
+            self.coin_menu.configure(values=list(self.coin_map))
+            self.coin_menu.set(self.coin_var.get())
+            self.tickers = fetch_tickers(list(self.coin_map),
+                                         self.coin_map)
+            self.prices = {coin: t['price']
+                           for coin, t in self.tickers.items()}
+            # The GUI is the engine: every refresh checks limit
+            # orders and price alerts against the fresh prices.
+            peaks_before = trailing_order_state(portfolio)
+            events = process_orders_and_alerts(portfolio, self.prices)
+            snapshot = record_value_snapshot(portfolio, self.prices)
+            # A trailing stop's peak can rise with no event; save it
+            # or the next reload forgets the peak.
+            if (events or snapshot
+                    or trailing_order_state(portfolio) != peaks_before):
+                self.save(portfolio)
+            self.set_status(
+                'Prices updated. ' + ('Live stream connected.'
+                                      if self.ws_live
+                                      else 'Auto-refresh every 30s.'))
+        except (requests.exceptions.RequestException, KrakenError) as e:
+            self.set_status(f'Error fetching prices: {e}', RED)
+        self.show_portfolio(portfolio)
+        self.draw_chart()
+        if events:
+            self.bell()
+            self.set_status('  '.join(events), GREEN)
+        # Coin list changed? Restart the stream so it subscribes to
+        # exactly the current coins (the thread reconnects itself).
+        symbols = {ws_symbol(c) for c in self.coin_map}
+        if self.ws_app is not None and symbols != self.ws_symbols:
+            self.ws_app.close()
+
+    def auto_refresh(self):
+        self.refresh()
+        self.after(REFRESH_MS, self.auto_refresh)
+
+    def start_stream(self):
+        """Open Kraken's public WebSocket ticker stream in a thread.
+
+        The thread only parses messages and drops them in a queue;
+        drain_stream() applies them on the UI thread. If the
+        websocket-client package is missing or the connection drops,
+        the GUI keeps its 30-second REST polling, and the thread
+        retries with backoff until the stream is back.
+        """
+        if websocket is None:
+            self.live_label.configure(
+                text='○ polling (pip install websocket-client '
+                     'for live)')
+            return
+        threading.Thread(target=self._stream_loop, daemon=True).start()
+
+    def _stream_loop(self):
+        backoff = 2
+        while True:
+            symbols = sorted(ws_symbol(c) for c in self.coin_map)
+            if not symbols:
+                time.sleep(1)
+                continue
+            self.ws_symbols = set(symbols)
+
+            def on_open(ws):
+                ws.send(json.dumps({
+                    'method': 'subscribe',
+                    'params': {'channel': 'ticker', 'symbol': symbols}}))
+                self.ws_queue.put(('live', True))
+
+            def on_message(_ws, message):
+                updates = parse_ticker_message(message)
+                if updates:
+                    self.ws_queue.put(('ticks', updates))
+
+            def on_close(_ws, *_args):
+                self.ws_queue.put(('live', False))
+
+            self.ws_app = websocket.WebSocketApp(
+                WS_URL, on_open=on_open, on_message=on_message,
+                on_close=on_close, on_error=lambda _ws, _e: None)
+            try:
+                self.ws_app.run_forever(ping_interval=20,
+                                        ping_timeout=10)
+            except Exception:
+                pass
+            self.ws_queue.put(('live', False))
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 30)
+
+    def drain_stream(self):
+        """Apply queued stream ticks: prices, orders/alerts, redraw."""
+        updates = {}
+        try:
+            while True:
+                kind, payload = self.ws_queue.get_nowait()
+                if kind == 'live':
+                    self.ws_live = payload
+                    self.live_label.configure(
+                        text='● LIVE' if payload else '○ polling',
+                        text_color=GREEN if payload else MUTED)
+                else:
+                    updates.update(payload)
+        except queue.Empty:
+            pass
+        if updates:
+            for coin, tick in updates.items():
+                if coin in self.coin_map:
+                    self.tickers[coin] = tick
+                    self.prices[coin] = tick['price']
+                    # Stretch the current candle live in every cached
+                    # interval: close follows the tick, wick extends.
+                    for (cached_coin, _interval), candles in \
+                            self.chart_cache.items():
+                        if cached_coin == coin and candles:
+                            last = candles[-1]
+                            last['close'] = tick['price']
+                            last['high'] = max(last['high'],
+                                               tick['price'])
+                            last['low'] = min(last['low'],
+                                              tick['price'])
+            portfolio = self.load()
+            peaks_before = trailing_order_state(portfolio)
+            events = process_orders_and_alerts(portfolio, self.prices)
+            if events:
+                record_value_snapshot(portfolio, self.prices,
+                                      min_interval_seconds=0)
+                self.save(portfolio)
+            elif trailing_order_state(portfolio) != peaks_before:
+                # Peak rose (or a deferred stop just reserved):
+                # persist it now, since the next tick reloads.
+                self.save(portfolio)
+            self.show_portfolio(portfolio)
+            self.draw_chart()
+            if events:
+                self.bell()
+                self.set_status('  '.join(events), GREEN)
+        self.after(STREAM_DRAIN_MS, self.drain_stream)
+
+    # ---------- chart ----------
+
+    def set_range(self, label):
+        self.chart_range = label
+        # 720 candles would merge into a solid band; default that
+        # range to the line, the rest to candles. Toggle overrides.
+        self.chart_style = 'line' if label == '30D' else 'candles'
+        self.style_switch.set(self.chart_style.capitalize())
+        self.draw_chart()
+
+    def set_style(self, style):
+        self.chart_style = style
+        self.draw_chart()
+
+    def _indicators_changed(self):
+        self.show_sma = self.sma_var.get()
+        self.show_ema = self.ema_var.get()
+        self.show_volume = self.volume_var.get()
+        self.draw_chart()
+
+    def draw_chart(self):
+        coin = self.coin_var.get()
+        self.chart_title.configure(text=f'{coin} price chart')
+        canvas = self.chart
+        canvas.delete('all')
+        self._chart_view = None
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
+        if width < 50 or height < 50:
+            return
+        interval, count = CHART_RANGES[self.chart_range]
+        key = (coin, interval)
+        if key not in self.chart_cache:
+            try:
+                self.chart_cache[key] = fetch_candles(
+                    coin, interval=interval, coin_map=self.coin_map)
+            except (requests.exceptions.RequestException, KrakenError,
+                    KeyError) as e:
+                canvas.create_text(width // 2, height // 2, fill=MUTED,
+                                   text=f'Chart unavailable: {e}')
+                return
+        all_candles = self.chart_cache[key]
+        candles = all_candles[-count:]
+        if len(candles) < 2:
+            return
+        offset = len(all_candles) - len(candles)
+        closes = [c['close'] for c in candles]
+        low = min(c['low'] for c in candles)
+        high = max(c['high'] for c in candles)
+        span = (high - low) or 1
+        pad_x, pad_top, pad_bottom = 8, 18, 18
+        plot_w = width - 2 * pad_x
+        plot_h = height - pad_top - pad_bottom
+
+        def y_of(price):
+            return pad_top + (high - price) / span * plot_h
+
+        def x_of(i):
+            if self.chart_style == 'candles':
+                return pad_x + (i + 0.5) * plot_w / len(candles)
+            return pad_x + i * plot_w / (len(candles) - 1)
+
+        self._chart_view = {'candles': candles, 'x_of': x_of,
+                            'pad_top': pad_top,
+                            'bottom': height - pad_bottom}
+        color = GREEN if closes[-1] >= closes[0] else RED
+
+        # Volume bars in the bottom ~18% of the plot, behind price.
+        if self.show_volume:
+            volumes = [c.get('volume', 0.0) for c in candles]
+            max_volume = max(volumes) or 1.0
+            vol_h = plot_h * 0.18
+            base = height - pad_bottom
+            slot = plot_w / len(candles)
+            bar_w = max(1.0, slot * 0.65)
+            for i, candle in enumerate(candles):
+                bar = volumes[i] / max_volume * vol_h
+                if bar < 1:
+                    continue
+                up = candle['close'] >= candle['open']
+                canvas.create_rectangle(
+                    x_of(i) - bar_w / 2, base - bar,
+                    x_of(i) + bar_w / 2, base,
+                    fill=VOL_UP if up else VOL_DOWN, outline='')
+
+        if self.chart_style == 'candles':
+            slot = plot_w / len(candles)
+            body_w = max(1.0, slot * 0.65)
+            for i, candle in enumerate(candles):
+                x = x_of(i)
+                up = candle['close'] >= candle['open']
+                c = GREEN if up else RED
+                canvas.create_line(x, y_of(candle['high']),
+                                   x, y_of(candle['low']), fill=c)
+                top = y_of(max(candle['open'], candle['close']))
+                bottom = y_of(min(candle['open'], candle['close']))
+                canvas.create_rectangle(
+                    x - body_w / 2, top, x + body_w / 2,
+                    max(bottom, top + 1), fill=c, outline='')
+        else:
+            points = []
+            for i, close in enumerate(closes):
+                points.extend([x_of(i), y_of(close)])
+            area = points + [width - pad_x, height - pad_bottom,
+                             pad_x, height - pad_bottom]
+            canvas.create_polygon(area, fill='#2e2e4a', outline='')
+            canvas.create_line(points, fill=color, width=2, smooth=True)
+
+        # Indicator overlays, warmed up over the full cached history.
+        all_closes = [c['close'] for c in all_candles]
+        legend_x = pad_x + 150
+        for shown, series, line_color, label in [
+                (self.show_sma, sma_series(all_closes, 20), SMA_COLOR,
+                 'SMA 20'),
+                (self.show_ema, ema_series(all_closes, 50), EMA_COLOR,
+                 'EMA 50')]:
+            if not shown:
+                continue
+            points = []
+            for i in range(len(candles)):
+                value = series[offset + i]
+                if value is not None and low <= value <= high:
+                    points.extend([x_of(i), y_of(value)])
+                elif points:
+                    if len(points) >= 4:
+                        canvas.create_line(points, fill=line_color,
+                                           width=1)
+                    points = []
+            if len(points) >= 4:
+                canvas.create_line(points, fill=line_color, width=1)
+            canvas.create_text(legend_x, 9, anchor='w', fill=line_color,
+                               font=('Segoe UI', 9, 'bold'), text=label)
+            legend_x += 58
+
+        # Dashed line at average cost, when this coin is held.
+        cost = avg_cost(self.load(), coin)
+        if cost is not None and low <= cost <= high:
+            y = y_of(cost)
+            canvas.create_line(pad_x, y, width - pad_x, y,
+                               fill=COST_COLOR, dash=(5, 4), width=1)
+            canvas.create_text(width - pad_x, y - 8, anchor='e',
+                               fill=COST_COLOR,
+                               font=('Segoe UI', 9, 'bold'),
+                               text=f'Avg cost {format_price(cost)}')
+
+        change = (closes[-1] - closes[0]) / closes[0] * 100
+        canvas.create_text(pad_x, 9, anchor='w', fill=MUTED,
+                           font=('Segoe UI', 9),
+                           text=f'High {format_price(high)}')
+        canvas.create_text(width - pad_x, 9, anchor='e', fill=color,
+                           font=('Segoe UI', 9, 'bold'),
+                           text=f'{change:+.2f}%')
+        canvas.create_text(pad_x, height - 9, anchor='w', fill=MUTED,
+                           font=('Segoe UI', 9),
+                           text=f'Low {format_price(low)}')
+        canvas.create_text(width - pad_x, height - 9, anchor='e',
+                           fill=FG, font=('Segoe UI', 9),
+                           text=f'Now {format_price(closes[-1])}')
+
+    def chart_crosshair(self, event):
+        """Vertical line + OHLC readout for the hovered candle."""
+        view = self._chart_view
+        canvas = self.chart
+        canvas.delete('crosshair')
+        if not view:
+            return
+        candles = view['candles']
+        x_of = view['x_of']
+        index = min(range(len(candles)),
+                    key=lambda i: abs(x_of(i) - event.x))
+        candle = candles[index]
+        x = x_of(index)
+        canvas.create_line(x, view['pad_top'], x, view['bottom'],
+                           fill=MUTED, dash=(3, 3), tags='crosshair')
+        volume = candle.get('volume', 0.0)
+        vol_text = (f'{volume:,.0f}' if volume >= 1
+                    else f'{volume:.4f}'.rstrip('0'))
+        text = (f"O {format_price(candle['open'])}  "
+                f"H {format_price(candle['high'])}  "
+                f"L {format_price(candle['low'])}  "
+                f"C {format_price(candle['close'])}  Vol {vol_text}")
+        width = canvas.winfo_width()
+        anchor = 'nw' if x < width * 0.55 else 'ne'
+        text_x = x + 8 if anchor == 'nw' else x - 8
+        item = canvas.create_text(text_x, view['pad_top'] + 4,
+                                  anchor=anchor, fill=FG,
+                                  font=('Consolas', 9), text=text,
+                                  tags='crosshair')
+        box = canvas.bbox(item)
+        if box:
+            if box[0] < 6:
+                canvas.move(item, 6 - box[0], 0)
+            elif box[2] > width - 6:
+                canvas.move(item, width - 6 - box[2], 0)
+            box = canvas.bbox(item)
+            rect = canvas.create_rectangle(
+                box[0] - 4, box[1] - 2, box[2] + 4, box[3] + 2,
+                fill=CARD, outline=MUTED, tags='crosshair')
+            canvas.tag_lower(rect, item)
+
+    def draw_value_chart(self, portfolio=None):
+        """Line chart of recorded portfolio value snapshots."""
+        canvas = self.value_canvas
+        canvas.delete('all')
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
+        if width < 50 or height < 50:
+            return
+        portfolio = portfolio or self.load()
+        history = portfolio.get('value_history', [])
+        if len(history) < 2:
+            canvas.create_text(
+                width // 2, height // 2, fill=MUTED, justify='center',
+                font=('Segoe UI', 11),
+                text='Not enough value snapshots yet.\n'
+                     'One is recorded every 5 minutes while the GUI '
+                     'runs, and after each trade.')
+            return
+        values = [snap['value'] for snap in history]
+        low, high = min(values), max(values)
+        span = (high - low) or 1
+        pad_x, pad_top, pad_bottom = 10, 22, 22
+        plot_w = width - 2 * pad_x
+        plot_h = height - pad_top - pad_bottom
+        points = []
+        for i, value in enumerate(values):
+            x = pad_x + i * plot_w / (len(values) - 1)
+            y = pad_top + (high - value) / span * plot_h
+            points.extend([x, y])
+        color = GREEN if values[-1] >= values[0] else RED
+        area = points + [width - pad_x, height - pad_bottom,
+                         pad_x, height - pad_bottom]
+        canvas.create_polygon(area, fill='#2e2e4a', outline='')
+        canvas.create_line(points, fill=color, width=2, smooth=True)
+        change = values[-1] - values[0]
+        percent = change / values[0] * 100 if values[0] else 0.0
+        canvas.create_text(pad_x, 11, anchor='w', fill=FG,
+                           font=('Segoe UI', 10, 'bold'),
+                           text=f'Portfolio value  '
+                                f'({len(values)} snapshots)')
+        canvas.create_text(width - pad_x, 11, anchor='e', fill=color,
+                           font=('Segoe UI', 10, 'bold'),
+                           text=f'{change:+,.2f} ({percent:+.2f}%)')
+        canvas.create_text(pad_x, height - 11, anchor='w', fill=MUTED,
+                           font=('Segoe UI', 9),
+                           text=f"Low ${low:,.2f}   {history[0]['time']}")
+        canvas.create_text(width - pad_x, height - 11, anchor='e',
+                           fill=FG, font=('Segoe UI', 9),
+                           text=f'Now ${values[-1]:,.2f}   '
+                                f'High ${high:,.2f}')
+
+    # ---------- trading actions ----------
+
+    def _guard(self):
+        """Double-submit guard: True if an action is already running."""
+        if self._busy:
+            return True
+        self._busy = True
+        return False
+
+    def read_amount(self):
+        text = self.amount_entry.get().strip()
+        try:
+            dollars = float(text)
+        except ValueError:
+            self.set_status(f"Error: '{text}' is not a number of "
+                            f'dollars.', RED)
+            return None
+        if dollars <= 0:
+            self.set_status('Error: amount must be more than $0.', RED)
+            return None
+        return dollars
+
+    def read_target(self):
+        text = self.target_entry.get().strip()
+        try:
+            target = float(text.rstrip('%'))
+        except ValueError:
+            self.set_status(f"Error: target '{text}' is not a number.",
+                            RED)
+            return None
+        if target <= 0:
+            self.set_status('Error: target price must be more than $0.',
+                            RED)
+            return None
+        return target
+
+    def buy(self):
+        if self._guard():
+            return
+        try:
+            dollars = self.read_amount()
+            if dollars is None:
+                return
+            coin = self.coin_var.get()
+            portfolio = self.load()  # reload before trading
+            if dollars > portfolio['cash']:
+                self.set_status(
+                    f"Error: not enough cash. You have "
+                    f"${portfolio['cash']:,.2f}.", RED)
+                return
+            try:
+                price = fetch_price(coin, get_coins(portfolio))
+            except (requests.exceptions.RequestException,
+                    KrakenError) as e:
+                self.set_status(f'Error fetching {coin} price: {e}',
+                                RED)
+                return
+            if not messagebox.askyesno(
+                    'Confirm buy',
+                    f'Buy ${dollars:,.2f} of {coin} at '
+                    f'{format_price(price)}?\n'
+                    f'(0.26% fee included in the fill.)'):
+                self.set_status('Buy cancelled.')
+                return
+            self.prices[coin] = price
+            try:
+                amount, fee = apply_buy(portfolio, coin, dollars, price)
+            except ValueError as e:
+                self.set_status(f'Error: {e}', RED)
+                return
+            record_value_snapshot(portfolio, self.prices,
+                                  min_interval_seconds=0)
+            self.save(portfolio)
+            self.show_portfolio(portfolio)
+            self.set_status(
+                f'Bought {amount:.8f} {coin} for ${dollars:,.2f} '
+                f'at {format_price(price)} (fee ${fee:,.2f}).', GREEN)
+        finally:
+            self._busy = False
+
+    def sell(self):
+        if self._guard():
+            return
+        try:
+            dollars = self.read_amount()
+            if dollars is None:
+                return
+            coin = self.coin_var.get()
+            portfolio = self.load()  # reload before trading
+            try:
+                price = fetch_price(coin, get_coins(portfolio))
+            except (requests.exceptions.RequestException,
+                    KrakenError) as e:
+                self.set_status(f'Error fetching {coin} price: {e}',
+                                RED)
+                return
+            if not messagebox.askyesno(
+                    'Confirm sell',
+                    f'Sell ${dollars:,.2f} of {coin} at '
+                    f'{format_price(price)}?\n'
+                    f'(0.26% fee included in the fill.)'):
+                self.set_status('Sell cancelled.')
+                return
+            self.prices[coin] = price
+            try:
+                amount, fee = apply_sell(portfolio, coin, dollars, price)
+            except ValueError as e:
+                self.set_status(f'Error: {e}', RED)
+                return
+            record_value_snapshot(portfolio, self.prices,
+                                  min_interval_seconds=0)
+            self.save(portfolio)
+            self.show_portfolio(portfolio)
+            self.set_status(
+                f'Sold {amount:.8f} {coin} for ${dollars:,.2f} '
+                f'at {format_price(price)} (fee ${fee:,.2f}).', GREEN)
+        finally:
+            self._busy = False
+
+    def limit_order(self, kind):
+        if self._guard():
+            return
+        try:
+            dollars = self.read_amount()
+            target = self.read_target()
+            if dollars is None or target is None:
+                return
+            coin = self.coin_var.get()
+            portfolio = self.load()
+            try:
+                order = place_limit_order(portfolio, kind, coin,
+                                          dollars, target)
+            except ValueError as e:
+                self.set_status(f'Error: {e}', RED)
+                return
+            # Fill right away if the condition is already met.
+            events = process_orders_and_alerts(portfolio, self.prices)
+            self.save(portfolio)
+            self.set_view('orders')
+            self.show_portfolio(portfolio)
+            if events:
+                self.bell()
+                self.set_status('  '.join(events), GREEN)
+            else:
+                reserved = (f"${dollars:,.2f} cash reserved"
+                            if kind == 'buy' else
+                            f"{order['reserved_amount']:.8f} {coin} "
+                            f'reserved')
+                self.set_status(
+                    f"Placed limit {kind} #{order['id']}: "
+                    f'${dollars:,.2f} {coin} at '
+                    f'{format_price(target)} ({reserved}). '
+                    f'Double-click it in Orders to cancel.', GREEN)
+        finally:
+            self._busy = False
+
+    def price_alert(self, direction):
+        if self._guard():
+            return
+        try:
+            target = self.read_target()
+            if target is None:
+                return
+            coin = self.coin_var.get()
+            portfolio = self.load()
+            try:
+                alert = place_alert(portfolio, coin, direction, target)
+            except ValueError as e:
+                self.set_status(f'Error: {e}', RED)
+                return
+            events = process_orders_and_alerts(portfolio, self.prices)
+            self.save(portfolio)
+            self.set_view('alerts')
+            self.show_portfolio(portfolio)
+            if events:
+                self.bell()
+                self.set_status('  '.join(events), GREEN)
+            else:
+                self.set_status(
+                    f"Alert #{alert['id']} set: {coin} {direction} "
+                    f'{format_price(target)}. Double-click it in '
+                    f'Alerts to delete.', GREEN)
+        finally:
+            self._busy = False
+
+    def protective_order(self, kind):
+        if self._guard():
+            return
+        try:
+            dollars = self.read_amount()
+            target = self.read_target()
+            if dollars is None or target is None:
+                return
+            coin = self.coin_var.get()
+            portfolio = self.load()
+            try:
+                order = place_protective_order(
+                    portfolio, kind, coin, dollars, target,
+                    current_price=self.prices.get(coin))
+            except ValueError as e:
+                self.set_status(f'Error: {e}', RED)
+                return
+            # Fill right away if the condition is already met.
+            events = process_orders_and_alerts(portfolio, self.prices)
+            self.save(portfolio)
+            self.set_view('orders')
+            self.show_portfolio(portfolio)
+            if events:
+                self.bell()
+                self.set_status('  '.join(events), GREEN)
+            else:
+                label = {'stop_loss': 'stop-loss',
+                         'take_profit': 'take-profit',
+                         'trailing_stop': 'trailing stop'}[kind]
+                self.set_status(
+                    f"Placed {label} #{order['id']}: "
+                    f'${dollars:,.2f} {coin} '
+                    f"({order['reserved_amount']:.8f} {coin} "
+                    f'reserved). Double-click it in Orders to cancel.',
+                    GREEN)
+        finally:
+            self._busy = False
+
+    # ---------- AI Strategy Lab ----------
+
+    def gui_run_lab(self):
+        if self.lab_running:
+            return
+        coin = self.coin_var.get()
+        goal = self.lab_goal_entry.get().strip() or \
+            'Beat buy-and-hold with lower drawdown'
+        label = self.lab_backend_menu.get()
+        backend = next(name for name, text
+                       in ai_strategy.BACKEND_LABELS.items()
+                       if text == label)
+        rounds = int(self.lab_rounds_menu.get())
+        interval = self.lab_interval_menu.get().lower()
+        multi = self.lab_multi_var.get()
+        coin_map = dict(self.coin_map)
+        self.lab_running = True
+        self.lab_result = None
+        self.lab_lines = []
+        self.lab_run_btn.configure(state='disabled', text='Running...')
+        self.lab_save_btn.configure(state='disabled')
+        self.lab_rank_entry.configure(state='disabled')
+        self.show_list(self.load())
+        self.set_status(f'Strategy Lab running for {coin} '
+                        f'({interval}) via {label} '
+                        f'— the window stays usable.')
+
+        def work():
+            try:
+                candles = fetch_candles(
+                    coin,
+                    interval=ai_strategy.INTERVALS[interval]
+                    ['kraken_minutes'],
+                    coin_map=coin_map)
+                result = ai_strategy.run_lab(
+                    goal, coin, candles, backend=backend, rounds=rounds,
+                    progress=lambda line: self.lab_queue.put(
+                        ('line', line)),
+                    interval=interval, validate_coins=multi,
+                    coin_map=coin_map)
+                self.lab_queue.put(('done', result))
+            except (requests.exceptions.RequestException, KrakenError,
+                    ai_strategy.LabError) as e:
+                self.lab_queue.put(('error', str(e)))
+            except Exception as e:  # never leave the button stuck
+                self.lab_queue.put(('error', f'Unexpected error: {e}'))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(200, self._drain_lab_queue)
+
+    def _drain_lab_queue(self):
+        try:
+            while True:
+                kind, payload = self.lab_queue.get_nowait()
+                if kind == 'line':
+                    self.lab_lines.append(payload)
+                elif kind == 'done':
+                    self.lab_result = payload
+                    self.lab_lines.append('')
+                    self.lab_lines.extend(
+                        ai_strategy.format_lab_result(payload))
+                    self.lab_running = False
+                    self.lab_run_btn.configure(state='normal',
+                                               text='Run Lab')
+                    if payload['leaderboard']:
+                        self.lab_rank_entry.configure(state='normal')
+                        self.lab_rank_var.set('1')
+                        self.lab_save_btn.configure(state='normal')
+                    self.set_status(
+                        'Strategy Lab finished. Pick a rank and '
+                        'save it, or run another round.', GREEN)
+                elif kind == 'error':
+                    self.lab_lines.append(f'Error: {payload}')
+                    self.lab_running = False
+                    self.lab_run_btn.configure(state='normal',
+                                               text='Run Lab')
+                    self.set_status(f'Strategy Lab error: {payload}',
+                                    RED)
+        except queue.Empty:
+            pass
+        if self.view == 'lab':
+            self.show_list(self.load())
+        if self.lab_running:
+            self.after(200, self._drain_lab_queue)
+
+    def _lab_rank_changed(self):
+        """Keep the save button labeled with the chosen rank."""
+        rank = self.lab_rank_var.get().strip()
+        self.lab_save_btn.configure(
+            text=f"Save strategy #{rank or '?'}")
+
+    def gui_save_rank_strategy(self):
+        """Save the leaderboard strategy at the chosen rank.
+
+        Stays enabled afterwards so another rank can be saved too
+        (e.g. #1 and the best multi-coin generalizer at #5)."""
+        if not self.lab_result or not self.lab_result['leaderboard']:
+            return
+        try:
+            rank = int(self.lab_rank_var.get().strip())
+        except ValueError:
+            self.set_status(
+                f"Rank '{self.lab_rank_var.get()}' is not a number "
+                f'— pick a leaderboard rank to save.', RED)
+            return
+        try:
+            entry = ai_strategy.leaderboard_entry(self.lab_result, rank)
+        except ValueError as e:
+            self.set_status(str(e), RED)
+            return
+        portfolio = self.load()
+        try:
+            record = ai_strategy.save_strategy(portfolio, entry)
+        except ValueError as e:
+            self.set_status(f'Error: {e}', RED)
+            return
+        self.save(portfolio)
+        self.set_status(
+            f"Saved strategy #{rank} '{record['name']}' — listed "
+            f'at the bottom of the Lab tab. Pick another rank to '
+            f'save more.', GREEN)
+        self.show_list(portfolio)
+
+    # ---------- export / reset / backtest ----------
+
+    def gui_export(self):
+        if self._guard():
+            return
+        try:
+            portfolio = self.load()
+            try:
+                history_rows = export_history_csv(portfolio)
+                report_rows = export_report_csv(portfolio, self.prices)
+                export_xlsx(portfolio, self.prices)
+            except OSError as e:
+                self.set_status(f'Export failed: {e}', RED)
+                return
+            self.set_status(
+                f'Exported history.csv ({history_rows} trades), '
+                f'report.csv ({report_rows} coins), and '
+                f'portfolio.xlsx next to the program files.', GREEN)
+        finally:
+            self._busy = False
+
+    def gui_reset(self):
+        if self._guard():
+            return
+        try:
+            if not messagebox.askyesno(
+                    'Reset portfolio',
+                    f'Start over with ${STARTING_CASH:,} cash?\n\n'
+                    'Holdings, history, limit orders, and alerts are '
+                    'erased. Your coin list is kept.'):
+                return
+            portfolio = reset_portfolio(self.load())
+            self.save(portfolio)
+            self.backtest_lines = []
+            self.lab_lines = []
+            self.lab_result = None
+            self.refresh()
+            self.set_status(f'Portfolio reset to '
+                            f'${STARTING_CASH:,.2f}. Coin list kept.',
+                            GREEN)
+        finally:
+            self._busy = False
+
+    def gui_backtest(self):
+        coin = self.coin_var.get()
+        try:
+            fast = int(self.bt_fast_entry.get())
+            slow = int(self.bt_slow_entry.get())
+        except ValueError:
+            self.set_status('Fast/slow must be whole hours.', RED)
+            return
+        try:
+            closes = fetch_ohlc(coin, coin_map=self.coin_map)
+            result = backtest_sma(closes, fast=fast, slow=slow)
+        except (requests.exceptions.RequestException, KrakenError,
+                ValueError) as e:
+            self.set_status(f'Backtest failed: {e}', RED)
+            return
+        self.backtest_lines = format_backtest(coin, result)
+        self.show_list(self.load())
+        self.set_status(f"Backtest done: {coin} {fast}h/{slow}h "
+                        f"{result['return_pct']:+.2f}% vs buy & hold "
+                        f"{result['buy_hold_pct']:+.2f}%.", GREEN)
+
+    def gui_backtest_rsi(self):
+        coin = self.coin_var.get()
+        try:
+            closes = fetch_ohlc(coin, coin_map=self.coin_map)
+            result = backtest_rsi(closes)
+        except (requests.exceptions.RequestException, KrakenError,
+                ValueError) as e:
+            self.set_status(f'Backtest failed: {e}', RED)
+            return
+        self.backtest_lines = format_backtest(coin, result)
+        self.show_list(self.load())
+        self.set_status(f"RSI backtest done: {coin} "
+                        f"{result['return_pct']:+.2f}% vs buy & hold "
+                        f"{result['buy_hold_pct']:+.2f}%.", GREEN)
+
+    def gui_backtest_sweep(self):
+        coin = self.coin_var.get()
+        try:
+            closes = fetch_ohlc(coin, coin_map=self.coin_map)
+            results = sweep_sma(closes)
+        except (requests.exceptions.RequestException, KrakenError,
+                ValueError) as e:
+            self.set_status(f'Sweep failed: {e}', RED)
+            return
+        self.backtest_lines = format_sweep(coin, results)
+        self.show_list(self.load())
+        if results:
+            fast, slow, return_pct, _trades = results[0]
+            self.set_status(f'Sweep done: best {coin} combo '
+                            f'{fast}h/{slow}h at {return_pct:+.2f}%.',
+                            GREEN)
+
+    # ---------- coin management ----------
+
+    def rebuild_coin_menu(self):
+        """Refresh the coin dropdown after the coin list changes."""
+        self.coin_map = get_coins(self.load())
+        self.coin_menu.configure(values=list(self.coin_map))
+        if self.coin_var.get() not in self.coin_map:
+            self.coin_var.set(default_coin(self.coin_map))
+        self.coin_menu.set(self.coin_var.get())
+
+    def _coin_form_symbol(self):
+        return self.coin_symbol_entry.get().strip().upper()
+
+    def _after_coin_change(self, message):
+        self.rebuild_coin_menu()
+        self.refresh()  # also restarts the stream on the new coins
+        self.set_view('coins')
+        self.set_status(message, GREEN)
+
+    def gui_add_coin(self):
+        if self._guard():
+            return
+        try:
+            symbol = self._coin_form_symbol()
+            pair = (self.coin_pair_entry.get().strip().upper()
+                    or f'{symbol}USD')
+            portfolio = self.load()
+            if symbol in get_coins(portfolio):
+                self.set_status(f'{symbol} is already in your list. '
+                                f'Use Update to change its pair.', RED)
+                return
+            try:
+                key, price = resolve_coin_pair(pair)
+                symbol, pair, key = add_coin(portfolio, symbol, pair,
+                                             key)
+            except (requests.exceptions.RequestException, KrakenError,
+                    ValueError) as e:
+                self.set_status(f'Could not add {symbol} ({pair}): {e}',
+                                RED)
+                return
+            self.save(portfolio)
+            self._after_coin_change(
+                f'Added {format_coin(symbol, pair, key)} — '
+                f'live price {format_price(price)}.')
+        finally:
+            self._busy = False
+
+    def gui_update_coin(self):
+        if self._guard():
+            return
+        try:
+            symbol = self._coin_form_symbol()
+            pair = self.coin_pair_entry.get().strip().upper()
+            if not pair:
+                self.set_status('Enter the new Kraken pair first.', RED)
+                return
+            portfolio = self.load()
+            try:
+                key, price = resolve_coin_pair(pair)
+                symbol, pair, key = update_coin(portfolio, symbol,
+                                                pair, key)
+            except (requests.exceptions.RequestException, KrakenError,
+                    ValueError) as e:
+                self.set_status(f'Could not update {symbol}: {e}', RED)
+                return
+            self.save(portfolio)
+            self._after_coin_change(
+                f'Updated {format_coin(symbol, pair, key)} — '
+                f'live price {format_price(price)}.')
+        finally:
+            self._busy = False
+
+    def gui_remove_coin(self):
+        if self._guard():
+            return
+        try:
+            symbol = self._coin_form_symbol()
+            if not messagebox.askyesno(
+                    'Remove coin',
+                    f'Remove {symbol} from your coin list?\n'
+                    'Past trades stay in history.'):
+                return
+            portfolio = self.load()
+            try:
+                symbol, _pair, _key = remove_coin(portfolio, symbol)
+            except ValueError as e:
+                self.set_status(str(e), RED)
+                return
+            self.save(portfolio)
+            self._after_coin_change(
+                f'Removed {symbol}. Past trades stay in history.')
+        finally:
+            self._busy = False
+
+    def gui_reset_coins(self):
+        if self._guard():
+            return
+        try:
+            if not messagebox.askyesno(
+                    'Reset coin list',
+                    'Reset to the default coin list?'):
+                return
+            portfolio = self.load()
+            try:
+                coin_map = reset_coins(portfolio)
+            except ValueError as e:
+                self.set_status(str(e), RED)
+                return
+            self.save(portfolio)
+            self._after_coin_change(
+                f'Coin list reset to the {len(coin_map)} defaults.')
+        finally:
+            self._busy = False
+
+
+if __name__ == '__main__':
+    app = PaperTradeCTkApp()
+    app.mainloop()
