@@ -313,11 +313,15 @@ streaming progress while it runs.
 
 ### Running a saved strategy (approval-gated)
 
-A saved strategy can be checked against live prices — stage 1 is
-CLI-first; a GUI button is the next step, built together. If the
-strategy you want is not saved yet, save it from the lab first (for
-example the daily BTC board's rank 5, Dual SMA Trend, with
-`save-rank=5` on the lab command), then:
+A saved strategy can be checked against live prices, from the CLI
+or from either GUI's **Lab** tab: pick it in the **Saved strategy**
+selector and click **Run strategy** — it runs on the coin it was
+saved from, at its saved candle interval, shows the same checklist
+in the Lab tab, and asks for approval in a dialog before any paper
+trade executes. If the strategy you want is not saved yet, save it
+from the lab first (for example the daily BTC board's rank 5, Dual
+SMA Trend, with `save-rank=5` on the lab command, or the Lab tab's
+**Save strategy #N** button), then:
 
 ```powershell
 python paper_trade.py strategies            # find its number
@@ -338,8 +342,8 @@ trade proposed (a buy spends the strategy's `position_pct` of your
 available cash; cash reserved by limit orders does not count).
 
 **Nothing trades without you.** The strategy proposes, you approve
-at the `Approve this paper trade? [y/N]` prompt, and only then does
-the paper trade execute. There is no background watcher and no
+at the `Approve this paper trade? [y/N]` prompt (or the GUI's
+approval dialog), and only then does the paper trade execute. There is no background watcher and no
 silent auto-trading; checking again later is another `strategies
 run`. One catch that follows from closed-candle signals: a crossover
 entry (`crosses_above`) fires only on the candle where the cross
@@ -358,8 +362,9 @@ move since that benchmark, so you can see whether the strategy beat
 simply holding the coin over the same period. Deleting a strategy
 with an open position is refused until you exit it; `reset` clears
 runs along with everything else. Paper money only, as everywhere in
-this simulator — and no GUI restart is needed for any of this, since
-it is CLI-only for now.
+this simulator. (After updating the GUI files, restart the GUI so
+the **Run strategy** button loads — a window opened earlier keeps
+running the old code.)
 
 ## GUI
 
@@ -417,8 +422,10 @@ you get a dark-themed window with:
   check checkbox, live progress with
   per-round accepted/rejected diagnostics, leaderboard with
   out-of-sample validation, a Save rank # selector with Save
-  strategy #N and Copy results buttons; Ctrl+A/Ctrl+C copy any
-  list);
+  strategy #N and Copy results buttons, and a Saved strategy
+  selector with a Run strategy button that checks a saved strategy
+  live and asks for approval before any paper trade; Ctrl+A/Ctrl+C
+  copy any list);
   the Coins tab lists your coins with a symbol/pair form and
   Add / Update / Remove / Reset buttons — click a coin
   in the list to fill the form;

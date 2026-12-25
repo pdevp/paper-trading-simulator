@@ -19,6 +19,7 @@ file (handy for trying it on a copy first).
 
 import json
 import os
+from datetime import datetime
 import queue
 import sys
 import threading
@@ -45,7 +46,8 @@ except ImportError:
     websocket = None
 
 import ai_strategy
-from paper_trade import (CHART_RANGES, KrakenError, STARTING_CASH, WS_URL,
+from paper_trade import (CHART_RANGES, FEE_RATE, KrakenError,
+                         STARTING_CASH, WS_URL,
                          add_coin, allocation, apply_buy, apply_sell,
                          avg_cost, backtest_rsi, backtest_sma,
                          build_report, cancel_order, coin_stats,
@@ -130,6 +132,9 @@ class PaperTradeCTkApp(ctk.CTk):
         self.lab_result = None
         self.lab_queue = queue.Queue()
         self.lab_running = False
+        self.strategy_queue = queue.Queue()
+        self.strategy_running = False
+        self._saved_strategy_labels = []
         self.list_items = {}     # view -> [(kind, id) or None per line]
         self.coin_map = {}
         self.ws_queue = queue.Queue()  # ticks from the stream thread
@@ -732,6 +737,25 @@ class PaperTradeCTkApp(ctk.CTk):
             checkbox_height=20,
             font=ctk.CTkFont(size=12)).pack(side='left',
                                             padx=(CARD_PAD, 0))
+        # Run a saved strategy live (approval-gated, like the CLI
+        # `strategies run`): pick it, click Run strategy, approve
+        # any proposed paper trade in the dialog. It runs on the
+        # coin it was saved from, at its saved candle interval.
+        run_row = ctk.CTkFrame(form, fg_color='transparent')
+        run_row.grid(row=4, column=0, columnspan=8, sticky='ew',
+                     pady=(GAP_SM, 0))
+        self._label(run_row, 'Saved strategy').pack(side='left',
+                                                    padx=(0, 6))
+        self.saved_strategy_menu = self._menu(
+            run_row, ['(no saved strategies)'], width=250)
+        self.saved_strategy_menu.pack(side='left', padx=(0, GAP_SM))
+        self.strategy_run_btn = self._button(
+            run_row, 'Run strategy', self.gui_run_saved_strategy,
+            accent=True)
+        self.strategy_run_btn.pack(side='left', padx=(0, GAP_SM))
+        self._label(run_row, '(saved coin; approval required)',
+                    size=10, color=MUTED).pack(side='left')
+        self._refresh_saved_strategy_menu()
         box = ctk.CTkTextbox(tab, font=MONO, wrap='none',
                              fg_color='#191d25', corner_radius=8,
                              border_spacing=8, text_color=FG)
@@ -1056,6 +1080,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 '',
                 'Saved strategies appear below after you save one.']
             saved = ai_strategy.list_strategies(portfolio)
+            self._refresh_saved_strategy_menu(portfolio)
             if saved and not self.lab_running:
                 lines = lines + ['', f'Saved strategies ({len(saved)}):']
                 for i, record in enumerate(saved, 1):
@@ -1789,7 +1814,7 @@ class PaperTradeCTkApp(ctk.CTk):
     # ---------- AI Strategy Lab ----------
 
     def gui_run_lab(self):
-        if self.lab_running:
+        if self.lab_running or self.strategy_running:
             return
         coin = self.coin_var.get()
         goal = self.lab_goal_entry.get().strip() or \
@@ -1806,6 +1831,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self.lab_result = None
         self.lab_lines = []
         self.lab_run_btn.configure(state='disabled', text='Running...')
+        self._update_strategy_buttons()
         self.lab_save_btn.configure(state='disabled')
         self.lab_rank_entry.configure(state='disabled')
         self.show_list(self.load())
@@ -1850,6 +1876,7 @@ class PaperTradeCTkApp(ctk.CTk):
                     self.lab_running = False
                     self.lab_run_btn.configure(state='normal',
                                                text='Run Lab')
+                    self._update_strategy_buttons()
                     if payload['leaderboard']:
                         self.lab_rank_entry.configure(state='normal')
                         self.lab_rank_var.set('1')
@@ -1862,6 +1889,7 @@ class PaperTradeCTkApp(ctk.CTk):
                     self.lab_running = False
                     self.lab_run_btn.configure(state='normal',
                                                text='Run Lab')
+                    self._update_strategy_buttons()
                     self.set_status(f'Strategy Lab error: {payload}',
                                     RED)
         except queue.Empty:
@@ -1903,11 +1931,319 @@ class PaperTradeCTkApp(ctk.CTk):
             self.set_status(f'Error: {e}', RED)
             return
         self.save(portfolio)
+        self._refresh_saved_strategy_menu(portfolio)
         self.set_status(
             f"Saved strategy #{rank} '{record['name']}' — listed "
             f'at the bottom of the Lab tab. Pick another rank to '
             f'save more.', GREEN)
         self.show_list(portfolio)
+
+    # ---------- run a saved strategy (approval-gated) ----------
+
+    def _refresh_saved_strategy_menu(self, portfolio=None):
+        """Sync the saved-strategy selector with portfolio.json,
+        keeping the current pick when it still exists."""
+        if not hasattr(self, 'saved_strategy_menu'):
+            return
+        saved = ai_strategy.list_strategies(
+            portfolio if portfolio is not None else self.load())
+        labels = []
+        for i, record in enumerate(saved, 1):
+            coin = str(record.get('coin') or '?').upper()
+            interval = record.get('interval') or 'hourly'
+            labels.append(f"{i}. {record['name']} ({coin}, {interval})")
+        if labels != self._saved_strategy_labels:
+            current = self.saved_strategy_menu.get()
+            self._saved_strategy_labels = labels
+            self.saved_strategy_menu.configure(
+                values=labels or ['(no saved strategies)'])
+            self.saved_strategy_menu.set(
+                current if current in labels
+                else (labels[0] if labels
+                      else '(no saved strategies)'))
+        self._update_strategy_buttons()
+
+    def _update_strategy_buttons(self):
+        """Run strategy / Run Lab guard each other and double-clicks."""
+        if not hasattr(self, 'strategy_run_btn'):
+            return
+        busy = self.lab_running or self.strategy_running
+        self.strategy_run_btn.configure(
+            state='disabled' if busy
+            or not self._saved_strategy_labels else 'normal',
+            text='Running...' if self.strategy_running
+            else 'Run strategy')
+        if self.strategy_running and not self.lab_running:
+            self.lab_run_btn.configure(state='disabled')
+        elif not self.lab_running:
+            self.lab_run_btn.configure(state='normal', text='Run Lab')
+
+    def _show_lab_result(self, portfolio):
+        """Show the Lab tab scrolled to the strategy check, so the
+        checklist reads from its first line (not the tail of the
+        longest status line)."""
+        self.show_list(portfolio)
+        box = self.boxes['lab']
+        for i in range(len(self.lab_lines) - 1, -1, -1):
+            if str(self.lab_lines[i]).startswith("Checking '"):
+                box.see(f'{i + 1}.0')
+                break
+        box.xview_moveto(0)
+
+    def gui_run_saved_strategy(self):
+        """Check the selected saved strategy against live prices.
+
+        Mirrors CLI `strategies run <number>`: candles + price are
+        fetched in a background thread (window stays usable), the
+        signal is read off the last closed candle, and any proposed
+        paper trade needs approval in a dialog before it executes.
+        Runs on the coin the strategy was saved from."""
+        if self.lab_running or self.strategy_running:
+            return
+        portfolio = self.load()
+        saved = ai_strategy.list_strategies(portfolio)
+        if not saved:
+            self._refresh_saved_strategy_menu(portfolio)
+            self.set_status(
+                'No saved strategies yet — run the Lab and save a '
+                'rank first, then Run strategy checks it live.', RED)
+            return
+        label = self.saved_strategy_menu.get()
+        try:
+            index = int(str(label).split('.', 1)[0])
+        except (ValueError, IndexError):
+            index = 1
+        try:
+            record = ai_strategy.get_saved_strategy(portfolio, index)
+        except ValueError as e:
+            self.set_status(f'Error: {e}', RED)
+            self._refresh_saved_strategy_menu(portfolio)
+            return
+        coin_map = get_coins(portfolio)
+        coin = str(record.get('coin')
+                   or default_coin(coin_map)).upper()
+        if coin not in coin_map:
+            self.set_status(
+                f"Error: '{record['name']}' was saved for {coin}, "
+                f"which is not in your coin list "
+                f"({', '.join(coin_map)}).", RED)
+            return
+        try:
+            interval = ai_strategy.normalize_interval(
+                record.get('interval') or 'hourly')
+        except ai_strategy.LabError as e:
+            self.set_status(f'Error: {e}', RED)
+            return
+        self.strategy_running = True
+        self._update_strategy_buttons()
+        if self.lab_lines:
+            self.lab_lines.append('')
+        self.lab_lines.append(
+            f"Checking '{record['name']}' on {coin} "
+            f"({interval} candles)...")
+        self.view = 'lab'
+        self.tabs.set('Lab')
+        self._show_lab_result(portfolio)
+        self.set_status(
+            f"Checking '{record['name']}' on {coin} — fetching "
+            f'candles and price; nothing trades without approval.')
+        name = record['name']
+
+        def work():
+            try:
+                candles = fetch_candles(
+                    coin,
+                    interval=ai_strategy.INTERVALS[interval]
+                    ['kraken_minutes'],
+                    coin_map=coin_map)
+                price = fetch_price(coin, coin_map)
+                self.strategy_queue.put(
+                    ('done', {'name': name, 'coin': coin,
+                              'interval': interval,
+                              'candles': candles, 'price': price}))
+            except (requests.exceptions.RequestException, KrakenError,
+                    ai_strategy.LabError) as e:
+                self.strategy_queue.put(('error', str(e)))
+            except Exception as e:  # never leave the button stuck
+                self.strategy_queue.put(
+                    ('error', f'Unexpected error: {e}'))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(200, self._drain_strategy_queue)
+
+    def _drain_strategy_queue(self):
+        try:
+            kind, payload = self.strategy_queue.get_nowait()
+        except queue.Empty:
+            if self.strategy_running:
+                self.after(200, self._drain_strategy_queue)
+            return
+        self.strategy_running = False
+        self._update_strategy_buttons()
+        if kind == 'error':
+            self.lab_lines.append(f'Error: {payload}')
+            self.set_status(f'Strategy check error: {payload}', RED)
+            self._show_lab_result(self.load())
+            return
+        self._finish_strategy_run(payload)
+
+    def _strategy_signal_lines(self, record, run, coin, interval,
+                               price, signal):
+        """Checklist readout mirroring the CLI run command."""
+        lines = [f"Strategy '{record['name']}' on {coin} "
+                 f"({interval} candles)"]
+        if record.get('description'):
+            lines.append(f"  {record['description']}")
+        if signal['signal_time'] is not None:
+            when = datetime.fromtimestamp(
+                signal['signal_time']).strftime('%Y-%m-%d %H:%M')
+            lines.append(
+                f"  Last closed candle: {when} "
+                f"(close {format_price(signal['signal_close'])})")
+        else:
+            lines.append('  Last closed candle: none yet')
+        lines.append(f'  Current price: {format_price(price)}')
+        if (run.get('position_amount') or 0) > 0:
+            lines.append(
+                f"  Position: holding {run['position_amount']:.8f} "
+                f"{coin} (entry {format_price(run['entry_price'])})")
+        else:
+            lines.append(
+                '  Position: flat (no open strategy position)')
+        lines.append(f"  Signal: {signal['action'].upper()} — "
+                     f"{signal['reason']}")
+        for label, conditions in (
+                ('Entry (ALL must hold)', signal['entry_conditions']),
+                ('Exit (ANY sells)', signal['exit_conditions'])):
+            for condition in conditions:
+                mark = '✓' if condition['met'] else '✗'
+                lines.append(f"    {label}: {mark} "
+                             f"{condition['description']}")
+        return lines
+
+    def _finish_strategy_run(self, payload):
+        """Evaluate, propose, approve, execute — the CLI flow.
+
+        Reloads the portfolio first so trades made while fetching
+        are not overwritten; buy size uses the fresh available
+        cash, exactly like the CLI."""
+        coin, interval, price = (payload['coin'], payload['interval'],
+                                 payload['price'])
+        portfolio = self.load()
+        try:
+            record = ai_strategy.get_saved_strategy(
+                portfolio, payload['name'])
+        except ValueError as e:
+            self.lab_lines.append(f'Error: {e}')
+            self.set_status(f'Error: {e}', RED)
+            self._show_lab_result(portfolio)
+            return
+        run = ai_strategy.activate_strategy(portfolio, record, coin,
+                                            price)
+        try:
+            signal = ai_strategy.evaluate_strategy(
+                record, run, payload['candles'], current_price=price,
+                now=time.time())
+        except ValueError as e:
+            self.save(portfolio)
+            self.lab_lines.append(f'Error: {e}')
+            self.set_status(f'Error: {e}', RED)
+            self._show_lab_result(portfolio)
+            return
+        self.prices[coin] = price
+        self.lab_lines.extend(self._strategy_signal_lines(
+            record, run, coin, interval, price, signal))
+        if signal['action'] == 'hold':
+            self.save(portfolio)
+            self.lab_lines.append(
+                '  No trade proposed. Run state saved; check again '
+                'after the next candle closes.')
+            self.lab_lines.append(
+                '  ' + ai_strategy.strategy_status(
+                    run, price)['summary'])
+            self.set_status(
+                f"'{record['name']}' on {coin}: HOLD — no trade "
+                f'proposed.', GREEN)
+            self.show_portfolio(portfolio)
+            self._show_lab_result(portfolio)
+            return
+        strategy = record.get('strategy') or record
+        if signal['action'] == 'buy':
+            dollars = round(portfolio['cash']
+                            * strategy.get('position_pct', 100)
+                            / 100, 2)
+            if dollars <= 0:
+                self.save(portfolio)
+                self.lab_lines.append(
+                    f'  Buy signal, but no available cash to spend '
+                    f"(cash ${portfolio['cash']:,.2f}; cash reserved "
+                    f'by limit orders does not count). '
+                    f'No trade made.')
+                self.set_status(
+                    f"'{record['name']}': buy signal, but no "
+                    f'available cash.', RED)
+                self._show_lab_result(portfolio)
+                return
+            amount = (dollars - dollars * FEE_RATE) / price
+            proposal = (
+                f'BUY ${dollars:,.2f} of {coin} '
+                f'(~{amount:.8f} {coin} after the 0.26% fee) at '
+                f"{format_price(price)} — "
+                f"{strategy.get('position_pct', 100):g}% of your "
+                f"${portfolio['cash']:,.2f} available cash.")
+        else:
+            amount = run['position_amount']
+            dollars = amount * price
+            proposal = (
+                f'SELL the strategy position of {amount:.8f} {coin} '
+                f'(~${dollars:,.2f} before the 0.26% fee) at '
+                f'{format_price(price)}. Coin you bought by hand '
+                f'is not touched.')
+        self.lab_lines.append(f'  Proposed paper trade: {proposal}')
+        self._show_lab_result(portfolio)
+        approved = messagebox.askyesno(
+            'Approve strategy paper trade?',
+            f"{record['name']} on {coin}: "
+            f"{signal['action'].upper()}\n\n{signal['reason']}\n\n"
+            f'Proposed paper trade: {proposal}\n\n'
+            f'Approve this paper trade?',
+            parent=self)
+        if not approved:
+            self.save(portfolio)
+            self.lab_lines.append(
+                '  Not approved — no trade made. (A crossover '
+                'signal fires only on the candle where the cross '
+                'happens, so declining can mean missing that one '
+                'signal.)')
+            self.set_status(
+                f"'{record['name']}' proposal declined — no trade "
+                f'made.', MUTED)
+            self._show_lab_result(portfolio)
+            return
+        try:
+            trade = ai_strategy.execute_strategy_signal(
+                portfolio, record, run, coin, signal, price)
+        except ValueError as e:
+            self.save(portfolio)
+            self.lab_lines.append(f'Error: {e}')
+            self.set_status(f'Error: {e}', RED)
+            self._show_lab_result(portfolio)
+            return
+        self.save(portfolio)
+        self.lab_lines.append(
+            f"  Done: {trade['action'].upper()} "
+            f"{trade['amount']:.8f} {coin} for "
+            f"${trade['dollars']:,.2f} at "
+            f"{format_price(trade['price'])} (fee "
+            f"${trade['fee']:,.2f}), tagged [{trade['source']}] "
+            f'in history.')
+        self.lab_lines.append(
+            '  ' + ai_strategy.strategy_status(run, price)['summary'])
+        self.set_status(
+            f"'{record['name']}': {trade['action'].upper()} "
+            f"{trade['amount']:.8f} {coin} executed (paper).", GREEN)
+        self.show_portfolio(portfolio)
+        self._show_lab_result(portfolio)
 
     # ---------- export / reset / backtest ----------
 
@@ -1945,6 +2281,7 @@ class PaperTradeCTkApp(ctk.CTk):
             self.backtest_lines = []
             self.lab_lines = []
             self.lab_result = None
+            self._refresh_saved_strategy_menu(portfolio)
             self.refresh()
             self.set_status(f'Portfolio reset to '
                             f'${STARTING_CASH:,.2f}. Coin list kept.',
