@@ -708,35 +708,42 @@ class PaperTradeCTkApp(ctk.CTk):
         btn_row = ctk.CTkFrame(form, fg_color='transparent')
         btn_row.grid(row=3, column=0, columnspan=8, sticky='ew',
                      pady=(GAP_SM, 0))
+        # Short labels + explicit widths: this row must fit the
+        # right-hand tab column (~550px at the minimum window)
+        # even under Windows display scaling, where wider fonts
+        # made pack() overlap the buttons instead of clipping.
         self.lab_run_btn = self._button(btn_row, 'Run Lab',
-                                        self.gui_run_lab, accent=True)
+                                        self.gui_run_lab, accent=True,
+                                        width=76)
         self.lab_run_btn.pack(side='left', padx=(0, GAP_SM))
         # Save any leaderboard rank, not just #1: the best
         # generalizer (multi-coin median) often sits lower.
         self._label(btn_row, 'Save rank #').pack(side='left',
                                                  padx=(0, 6))
         self.lab_rank_var = tk.StringVar(value='1')
-        self.lab_rank_entry = self._entry(btn_row, width=52)
+        self.lab_rank_entry = self._entry(btn_row, width=44)
         self.lab_rank_entry.configure(textvariable=self.lab_rank_var,
                                       state='disabled')
         self.lab_rank_entry.pack(side='left', padx=(0, GAP_SM))
         self.lab_save_btn = self._button(
-            btn_row, 'Save strategy #1', self.gui_save_rank_strategy)
+            btn_row, 'Save #1', self.gui_save_rank_strategy,
+            width=80)
         self.lab_save_btn.configure(state='disabled')
         self.lab_save_btn.pack(side='left', padx=(0, GAP_SM))
         self.lab_rank_var.trace_add(
             'write', lambda *_a: self._lab_rank_changed())
-        self._button(btn_row, 'Copy results',
-                     self.gui_copy_lab_results).pack(side='left')
+        self._button(btn_row, 'Copy',
+                     self.gui_copy_lab_results,
+                     width=64).pack(side='left')
         # Multi-coin generalization check, on by default.
         self.lab_multi_var = tk.BooleanVar(value=True)
         ctk.CTkCheckBox(
-            btn_row, text='Multi-coin check',
+            btn_row, text='Multi-coin',
             variable=self.lab_multi_var, fg_color=ACCENT,
             hover_color=ACCENT_HOVER, checkbox_width=20,
             checkbox_height=20,
             font=ctk.CTkFont(size=12)).pack(side='left',
-                                            padx=(CARD_PAD, 0))
+                                            padx=(GAP, 0))
         # Run a saved strategy live (approval-gated, like the CLI
         # `strategies run`): pick it, click Run strategy, approve
         # any proposed paper trade in the dialog. It runs on the
@@ -744,16 +751,16 @@ class PaperTradeCTkApp(ctk.CTk):
         run_row = ctk.CTkFrame(form, fg_color='transparent')
         run_row.grid(row=4, column=0, columnspan=8, sticky='ew',
                      pady=(GAP_SM, 0))
-        self._label(run_row, 'Saved strategy').pack(side='left',
+        self._label(run_row, 'Saved').pack(side='left',
                                                     padx=(0, 6))
         self.saved_strategy_menu = self._menu(
-            run_row, ['(no saved strategies)'], width=250)
+            run_row, ['(no saved strategies)'], width=215)
         self.saved_strategy_menu.pack(side='left', padx=(0, GAP_SM))
         self.strategy_run_btn = self._button(
             run_row, 'Run strategy', self.gui_run_saved_strategy,
-            accent=True)
+            accent=True, width=112)
         self.strategy_run_btn.pack(side='left', padx=(0, GAP_SM))
-        self._label(run_row, '(saved coin; approval required)',
+        self._label(run_row, '(approval required)',
                     size=10, color=MUTED).pack(side='left')
         self._refresh_saved_strategy_menu()
         box = ctk.CTkTextbox(tab, font=MONO, wrap='none',
@@ -1903,7 +1910,7 @@ class PaperTradeCTkApp(ctk.CTk):
         """Keep the save button labeled with the chosen rank."""
         rank = self.lab_rank_var.get().strip()
         self.lab_save_btn.configure(
-            text=f"Save strategy #{rank or '?'}")
+            text=f"Save #{rank or '?'}")
 
     def gui_save_rank_strategy(self):
         """Save the leaderboard strategy at the chosen rank.

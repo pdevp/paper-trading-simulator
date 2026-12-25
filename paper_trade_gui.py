@@ -470,7 +470,7 @@ class PaperTradeApp:
             font=("Segoe UI", 9), state='disabled')
         self.lab_rank_spin.pack(side='left', padx=(0, 3))
         self.lab_save_btn = tk.Button(
-            lab_btn_row, text="Save strategy #1",
+            lab_btn_row, text="Save #1",
             command=self.gui_save_rank_strategy, bg=BG, fg=FG,
             font=("Segoe UI", 9, "bold"), relief='flat', padx=6,
             state='disabled')
@@ -478,7 +478,7 @@ class PaperTradeApp:
         self.lab_rank_var.trace_add(
             'write', lambda *_a: self._lab_rank_changed())
         self.lab_copy_btn = tk.Button(
-            lab_btn_row, text="Copy results", command=self.gui_copy_lab_results,
+            lab_btn_row, text="Copy", command=self.gui_copy_lab_results,
             bg=BG, fg=FG, font=("Segoe UI", 9, "bold"),
             relief='flat', padx=6)
         self.lab_copy_btn.pack(side='left')
@@ -488,7 +488,7 @@ class PaperTradeApp:
         self.lab_multi_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             lab_btn_row,
-            text="Multi-coin check (5 other coins)",
+            text="Multi-coin check",
             variable=self.lab_multi_var, bg=PANEL, fg=FG,
             selectcolor=BG, activebackground=PANEL, activeforeground=FG,
             font=("Segoe UI", 9)).pack(side='left', padx=(10, 0))
@@ -498,7 +498,7 @@ class PaperTradeApp:
         # coin it was saved from, at its saved candle interval.
         run_row = tk.Frame(lab_inner, bg=PANEL)
         run_row.pack(fill='x', pady=(6, 0))
-        tk.Label(run_row, text="Saved strategy", bg=PANEL, fg=FG,
+        tk.Label(run_row, text="Saved", bg=PANEL, fg=FG,
                  font=("Segoe UI", 9)).pack(side='left', padx=(0, 4))
         self.saved_strategy_var = tk.StringVar(
             value='(no saved strategies)')
@@ -507,7 +507,7 @@ class PaperTradeApp:
             '(no saved strategies)')
         self.saved_strategy_menu.config(
             bg=BG, fg=FG, relief='flat', font=("Segoe UI", 9),
-            activebackground=ACCENT, width=34)
+            activebackground=ACCENT, width=30)
         self.saved_strategy_menu['menu'].config(bg=PANEL, fg=FG)
         self.saved_strategy_menu.pack(side='left', padx=(0, 5))
         self.strategy_run_btn = tk.Button(
@@ -516,7 +516,7 @@ class PaperTradeApp:
             font=("Segoe UI", 9, "bold"), relief='flat', padx=7,
             state='disabled')
         self.strategy_run_btn.pack(side='left', padx=(0, 5))
-        tk.Label(run_row, text="(saved coin; approval required)",
+        tk.Label(run_row, text="(approval required)",
                  bg=PANEL, fg=MUTED,
                  font=("Segoe UI", 9)).pack(side='left')
         self._refresh_saved_strategy_menu()
@@ -1336,7 +1336,7 @@ class PaperTradeApp:
         """Keep the save button labeled with the chosen rank."""
         rank = self.lab_rank_var.get().strip()
         self.lab_save_btn.config(
-            text=f"Save strategy #{rank or '?'}")
+            text=f"Save #{rank or '?'}")
 
     def gui_save_rank_strategy(self):
         """Save the leaderboard strategy at the chosen rank.
