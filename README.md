@@ -69,6 +69,8 @@ cd paper-trading-simulator
 | `python paper_trade.py strategies` | List saved Strategy Lab strategies (`strategies delete <n>` removes one) |
 | `python paper_trade.py strategies run 1` | Check saved strategy #1 against live prices; it proposes a paper trade, you approve or decline |
 | `python paper_trade.py strategies run 1 ETH` | Same, on ETH instead of the coin the strategy was saved from |
+| `python paper_trade.py strategies backtest 1` | Replay saved strategy #1 over the full candle window (~2y daily / ~30d hourly): return vs buy-and-hold, drawdown, Sharpe, trade list |
+| `python paper_trade.py strategies backtest 1 ETH` | Same replay, on ETH instead of the coin the strategy was saved from |
 | `python paper_trade.py strategies status` | Live strategy runs: position, strategy P/L, and buy-and-hold since activation |
 | `python paper_trade.py value-history` | Summary of recorded portfolio-value snapshots |
 | `python paper_trade.py export` | Write `history.csv`, `report.csv`, and `portfolio.xlsx` (`export history` / `export report` / `export xlsx` for one) |
@@ -314,14 +316,11 @@ streaming progress while it runs.
 ### Running a saved strategy (approval-gated)
 
 A saved strategy can be checked against live prices, from the CLI
-or from either GUI's **Lab** tab: pick it in the **Saved strategy**
-selector and click **Run strategy** — it runs on the coin it was
-saved from, at its saved candle interval, shows the same checklist
-in the Lab tab, and asks for approval in a dialog before any paper
-trade executes. If the strategy you want is not saved yet, save it
-from the lab first (for example the daily BTC board's rank 5, Dual
-SMA Trend, with `save-rank=5` on the lab command, or the Lab tab's
-**Save strategy #N** button), then:
+or with the Lab tab's **Saved** selector + **Run strategy** button
+(both GUIs). If the
+strategy you want is not saved yet, save it from the lab first (for
+example the daily BTC board's rank 5, Dual SMA Trend, with
+`save-rank=5` on the lab command), then:
 
 ```powershell
 python paper_trade.py strategies            # find its number
@@ -342,8 +341,8 @@ trade proposed (a buy spends the strategy's `position_pct` of your
 available cash; cash reserved by limit orders does not count).
 
 **Nothing trades without you.** The strategy proposes, you approve
-at the `Approve this paper trade? [y/N]` prompt (or the GUI's
-approval dialog), and only then does the paper trade execute. There is no background watcher and no
+at the `Approve this paper trade? [y/N]` prompt, and only then does
+the paper trade execute. There is no background watcher and no
 silent auto-trading; checking again later is another `strategies
 run`. One catch that follows from closed-candle signals: a crossover
 entry (`crosses_above`) fires only on the candle where the cross
@@ -362,9 +361,30 @@ move since that benchmark, so you can see whether the strategy beat
 simply holding the coin over the same period. Deleting a strategy
 with an open position is refused until you exit it; `reset` clears
 runs along with everything else. Paper money only, as everywhere in
-this simulator. (After updating the GUI files, restart the GUI so
-the **Run strategy** button loads — a window opened earlier keeps
-running the old code.)
+this simulator. Restart the GUI after updating so it loads the new
+buttons.
+
+### Backtesting a saved strategy
+
+`strategies backtest <number> [COIN]` replays a saved strategy over
+the **full candle window** at its saved interval — about 720 daily
+candles (~2 years) or 720 hourly (~30 days) — starting flat with
+$10,000, instead of the Lab's 70/30 development/held-out split. The
+still-forming last candle is excluded. It prints the rule, the
+window and date range, final value and return vs buy-and-hold, max
+drawdown, Sharpe, and every trade with its date, price, and reason
+(entry rule, exit rule, stop-loss, trailing stop, take-profit).
+The optional coin replays the same rules on a different coin, e.g.
+`strategies backtest 1 ETH`. It is read-only: no run is activated
+and no paper trade is made. The Lab tab's **Backtest** button beside
+**Run strategy** does the same on the saved coin and shows the
+identical readout in the Lab tab.
+
+One honesty note: the full window includes the period the Lab
+developed the strategy on, so this is a replay for checking the
+rule's behaviour (and other coins), not fresh out-of-sample
+evidence — that was the held-out 30% and multi-coin check at save
+time.
 
 ## GUI
 
@@ -422,10 +442,8 @@ you get a dark-themed window with:
   check checkbox, live progress with
   per-round accepted/rejected diagnostics, leaderboard with
   out-of-sample validation, a Save rank # selector with Save
-  strategy #N and Copy results buttons, and a Saved strategy
-  selector with a Run strategy button that checks a saved strategy
-  live and asks for approval before any paper trade; Ctrl+A/Ctrl+C
-  copy any list);
+  strategy #N and Copy results buttons; Ctrl+A/Ctrl+C copy any
+  list);
   the Coins tab lists your coins with a symbol/pair form and
   Add / Update / Remove / Reset buttons — click a coin
   in the list to fill the form;

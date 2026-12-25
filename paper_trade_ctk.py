@@ -134,6 +134,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self.lab_running = False
         self.strategy_queue = queue.Queue()
         self.strategy_running = False
+        self.strategy_backtesting = False
         self._saved_strategy_labels = []
         self.list_items = {}     # view -> [(kind, id) or None per line]
         self.coin_map = {}
@@ -753,15 +754,21 @@ class PaperTradeCTkApp(ctk.CTk):
                      pady=(GAP_SM, 0))
         self._label(run_row, 'Saved').pack(side='left',
                                                     padx=(0, 6))
+        # Menu narrowed and the '(approval required)' hint dropped
+        # so Run + Backtest fit the tab column at minimum window
+        # under Windows scaling (the overlap bug's lesson); the
+        # approval dialog and status line carry that message.
         self.saved_strategy_menu = self._menu(
-            run_row, ['(no saved strategies)'], width=215)
+            run_row, ['(no saved strategies)'], width=190)
         self.saved_strategy_menu.pack(side='left', padx=(0, GAP_SM))
         self.strategy_run_btn = self._button(
             run_row, 'Run strategy', self.gui_run_saved_strategy,
-            accent=True, width=112)
+            accent=True, width=104)
         self.strategy_run_btn.pack(side='left', padx=(0, GAP_SM))
-        self._label(run_row, '(approval required)',
-                    size=10, color=MUTED).pack(side='left')
+        self.strategy_backtest_btn = self._button(
+            run_row, 'Backtest', self.gui_backtest_saved_strategy,
+            width=84)
+        self.strategy_backtest_btn.pack(side='left')
         self._refresh_saved_strategy_menu()
         box = ctk.CTkTextbox(tab, font=MONO, wrap='none',
                              fg_color='#191d25', corner_radius=8,
@@ -1821,7 +1828,8 @@ class PaperTradeCTkApp(ctk.CTk):
     # ---------- AI Strategy Lab ----------
 
     def gui_run_lab(self):
-        if self.lab_running or self.strategy_running:
+        if (self.lab_running or self.strategy_running
+                or self.strategy_backtesting):
             return
         coin = self.coin_var.get()
         goal = self.lab_goal_entry.get().strip() or \
@@ -1974,13 +1982,20 @@ class PaperTradeCTkApp(ctk.CTk):
         """Run strategy / Run Lab guard each other and double-clicks."""
         if not hasattr(self, 'strategy_run_btn'):
             return
-        busy = self.lab_running or self.strategy_running
+        busy = (self.lab_running or self.strategy_running
+                or self.strategy_backtesting)
         self.strategy_run_btn.configure(
             state='disabled' if busy
             or not self._saved_strategy_labels else 'normal',
             text='Running...' if self.strategy_running
             else 'Run strategy')
-        if self.strategy_running and not self.lab_running:
+        self.strategy_backtest_btn.configure(
+            state='disabled' if busy
+            or not self._saved_strategy_labels else 'normal',
+            text='Testing...' if self.strategy_backtesting
+            else 'Backtest')
+        if (self.strategy_running or self.strategy_backtesting) \
+                and not self.lab_running:
             self.lab_run_btn.configure(state='disabled')
         elif not self.lab_running:
             self.lab_run_btn.configure(state='normal', text='Run Lab')
@@ -1992,7 +2007,8 @@ class PaperTradeCTkApp(ctk.CTk):
         self.show_list(portfolio)
         box = self.boxes['lab']
         for i in range(len(self.lab_lines) - 1, -1, -1):
-            if str(self.lab_lines[i]).startswith("Checking '"):
+            if str(self.lab_lines[i]).startswith(
+                    ("Checking '", "Backtesting '")):
                 box.see(f'{i + 1}.0')
                 break
         box.xview_moveto(0)
@@ -2005,7 +2021,8 @@ class PaperTradeCTkApp(ctk.CTk):
         signal is read off the last closed candle, and any proposed
         paper trade needs approval in a dialog before it executes.
         Runs on the coin the strategy was saved from."""
-        if self.lab_running or self.strategy_running:
+        if (self.lab_running or self.strategy_running
+                or self.strategy_backtesting):
             return
         portfolio = self.load()
         saved = ai_strategy.list_strategies(portfolio)
@@ -2078,18 +2095,108 @@ class PaperTradeCTkApp(ctk.CTk):
         threading.Thread(target=work, daemon=True).start()
         self.after(200, self._drain_strategy_queue)
 
+    def gui_backtest_saved_strategy(self):
+        """Replay the selected saved strategy over the full window.
+
+        Mirrors CLI `strategies backtest <number>`: candles are
+        fetched in a background thread, then the same backtester
+        the Lab used replays the rule over every closed candle at
+        its saved interval, on the coin it was saved from. Read-only
+        — no paper trade is proposed or made."""
+        if (self.lab_running or self.strategy_running
+                or self.strategy_backtesting):
+            return
+        portfolio = self.load()
+        saved = ai_strategy.list_strategies(portfolio)
+        if not saved:
+            self._refresh_saved_strategy_menu(portfolio)
+            self.set_status(
+                'No saved strategies yet — run the Lab and save a '
+                'rank first, then Backtest replays it.', RED)
+            return
+        label = self.saved_strategy_menu.get()
+        try:
+            index = int(str(label).split('.', 1)[0])
+        except (ValueError, IndexError):
+            index = 1
+        try:
+            record = ai_strategy.get_saved_strategy(portfolio, index)
+        except ValueError as e:
+            self.set_status(f'Error: {e}', RED)
+            self._refresh_saved_strategy_menu(portfolio)
+            return
+        coin_map = get_coins(portfolio)
+        coin = str(record.get('coin')
+                   or default_coin(coin_map)).upper()
+        if coin not in coin_map:
+            self.set_status(
+                f"Error: '{record['name']}' was saved for {coin}, "
+                f"which is not in your coin list "
+                f"({', '.join(coin_map)}).", RED)
+            return
+        try:
+            interval = ai_strategy.normalize_interval(
+                record.get('interval') or 'hourly')
+        except ai_strategy.LabError as e:
+            self.set_status(f'Error: {e}', RED)
+            return
+        self.strategy_backtesting = True
+        self._update_strategy_buttons()
+        if self.lab_lines:
+            self.lab_lines.append('')
+        self.lab_lines.append(
+            f"Backtesting '{record['name']}' on {coin} "
+            f"({interval} candles)...")
+        self.view = 'lab'
+        self.tabs.set('Lab')
+        self._show_lab_result(portfolio)
+        self.set_status(
+            f"Backtesting '{record['name']}' on {coin} — fetching "
+            f'candles; read-only, nothing trades.')
+
+        def work():
+            try:
+                candles = fetch_candles(
+                    coin,
+                    interval=ai_strategy.INTERVALS[interval]
+                    ['kraken_minutes'],
+                    coin_map=coin_map)
+                result = ai_strategy.backtest_saved_strategy(
+                    record, candles, coin=coin, now=time.time())
+                self.strategy_queue.put(
+                    ('backtest_done',
+                     ai_strategy.format_saved_backtest(result)))
+            except (requests.exceptions.RequestException, KrakenError,
+                    ai_strategy.LabError, ValueError) as e:
+                self.strategy_queue.put(('backtest_error', str(e)))
+            except Exception as e:  # never leave the button stuck
+                self.strategy_queue.put(
+                    ('backtest_error', f'Unexpected error: {e}'))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(200, self._drain_strategy_queue)
+
     def _drain_strategy_queue(self):
         try:
             kind, payload = self.strategy_queue.get_nowait()
         except queue.Empty:
-            if self.strategy_running:
+            if self.strategy_running or self.strategy_backtesting:
                 self.after(200, self._drain_strategy_queue)
             return
         self.strategy_running = False
+        self.strategy_backtesting = False
         self._update_strategy_buttons()
-        if kind == 'error':
+        if kind in ('error', 'backtest_error'):
             self.lab_lines.append(f'Error: {payload}')
-            self.set_status(f'Strategy check error: {payload}', RED)
+            what = ('Backtest' if kind == 'backtest_error'
+                    else 'Strategy check')
+            self.set_status(f'{what} error: {payload}', RED)
+            self._show_lab_result(self.load())
+            return
+        if kind == 'backtest_done':
+            self.lab_lines.extend(payload)
+            self.set_status('Backtest done — full-window replay '
+                            'in the Lab tab.', GREEN)
             self._show_lab_result(self.load())
             return
         self._finish_strategy_run(payload)

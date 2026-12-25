@@ -2381,3 +2381,118 @@ class TestLiveStrategyRuns(unittest.TestCase):
         with redirect_stdout(out):
             pt.strategies_command(fresh_portfolio(), ['status'])
         self.assertIn('No strategy runs yet', out.getvalue())
+
+
+class TestSavedStrategyBacktest(unittest.TestCase):
+    """`strategies backtest`: full-window replay of a saved rule,
+    read-only, same numbers in CLI and GUIs."""
+
+    def _portfolio_and_record(self, interval='daily'):
+        portfolio = fresh_portfolio()
+        record = ai.save_strategy(portfolio, {
+            'strategy': {
+                'name': 'Trend follower',
+                'entry': [{'indicator': 'price', 'op': '>',
+                           'value': 105}],
+                'exit': [{'indicator': 'price', 'op': '<',
+                          'value': 95}],
+                'position_pct': 50},
+            'coin': 'BTC', 'interval': interval})
+        return portfolio, record
+
+    def _timed_candles(self, closes, start=1700000000, step=86400):
+        candles = make_candles(closes)
+        for i, candle in enumerate(candles):
+            candle['time'] = start + i * step
+        return candles
+
+    def test_full_window_replay_and_format(self):
+        _portfolio, record = self._portfolio_and_record()
+        candles = self._timed_candles(
+            [100.0, 110.0, 120.0, 90.0, 100.0])
+        result = ai.backtest_saved_strategy(
+            record, candles, coin='ETH')
+        self.assertEqual(result['coin'], 'ETH')
+        self.assertEqual(result['interval'], 'daily')
+        self.assertEqual([t['action'] for t in result['trades']],
+                         ['buy', 'sell'])
+        self.assertEqual(result['trades'][0]['price'], 110.0)
+        self.assertFalse(result['dropped_forming'])
+        lines = ai.format_saved_backtest(result)
+        text = '\n'.join(lines)
+        self.assertIn("Backtest 'Trend follower' on ETH "
+                      "(daily candles)", text)
+        self.assertIn('Window: 5 daily candles', text)
+        self.assertIn('full window, no 70/30 split', text)
+        self.assertIn('Buy-and-hold:', text)
+        self.assertIn('Max drawdown', text)
+        self.assertIn('Sharpe', text)
+        self.assertIn('2 trades (1 buys, 1 sells)', text)
+        self.assertIn('BUY  at $110.00 (entry rule)', text)
+        self.assertIn('SELL at $90.00 (exit rule)', text)
+        self.assertIn('not fresh', text)
+
+    def test_forming_candle_excluded(self):
+        _portfolio, record = self._portfolio_and_record()
+        candles = self._timed_candles([100.0, 110.0, 120.0, 130.0])
+        # Last daily candle still forming: a buy on it would be a
+        # trade that can un-fire, so it is dropped.
+        now = candles[-1]['time'] + 3600
+        result = ai.backtest_saved_strategy(
+            record, candles, coin='BTC', now=now)
+        self.assertTrue(result['dropped_forming'])
+        self.assertEqual(len(result['used_candles']), 3)
+        text = '\n'.join(ai.format_saved_backtest(result))
+        self.assertIn('still-forming candle excluded', text)
+        with self.assertRaises(ValueError):
+            ai.backtest_saved_strategy(
+                record, candles[:2], coin='BTC',
+                now=candles[1]['time'] + 3600)
+
+    def test_never_traded_format(self):
+        _portfolio, record = self._portfolio_and_record()
+        result = ai.backtest_saved_strategy(
+            record, self._timed_candles([50.0, 51.0, 52.0]),
+            coin='BTC')
+        self.assertEqual(result['trade_count'], 0)
+        self.assertEqual(result['return_pct'], 0.0)
+        text = '\n'.join(ai.format_saved_backtest(result))
+        self.assertIn('No trades', text)
+        self.assertIn('flat at the end', text)
+
+    def test_cli_backtest_other_coin_and_errors(self):
+        import io
+        from contextlib import redirect_stdout
+        portfolio, _record = self._portfolio_and_record()
+        candles = self._timed_candles(
+            [100.0, 110.0, 120.0, 90.0])
+        out = io.StringIO()
+        with patch.object(pt, 'fetch_candles',
+                          return_value=candles) as fetch, \
+                redirect_stdout(out):
+            pt.strategies_command(
+                portfolio, ['backtest', '1', 'eth'])
+        text = out.getvalue()
+        self.assertIn("Backtest 'Trend follower' on ETH", text)
+        self.assertEqual(fetch.call_args[0][0], 'ETH')
+        self.assertEqual(fetch.call_args[1]['interval'], 1440)
+        # Read-only: no run activated, no trade, cash untouched.
+        self.assertEqual(portfolio.get('strategy_runs'), [])
+        self.assertEqual(portfolio['history'], [])
+        self.assertEqual(portfolio['cash'], 10000)
+        # Errors: no saved #9, unknown coin, usage, fetch failure.
+        for args, needle in (
+                (['backtest', '9'], 'No saved strategy #9'),
+                (['backtest', '1', 'NOPE'], "unknown coin 'NOPE'"),
+                (['backtest'], 'Usage:'),
+                (['backtest', '1', 'BTC', 'extra'], 'Usage:')):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                pt.strategies_command(portfolio, args)
+            self.assertIn(needle, out.getvalue(), args)
+        out = io.StringIO()
+        boom = pt.requests.exceptions.RequestException('down')
+        with patch.object(pt, 'fetch_candles', side_effect=boom), \
+                redirect_stdout(out):
+            pt.strategies_command(portfolio, ['backtest', '1'])
+        self.assertIn('Error: down', out.getvalue())

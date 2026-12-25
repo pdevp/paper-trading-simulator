@@ -1650,6 +1650,119 @@ def _record_strategy(record):
     return validate_strategy(record, interval), interval
 
 
+def closed_candles(candles, interval, now=None):
+    """Candles whose interval has fully elapsed by `now`.
+
+    now=None treats every candle as closed (tests, and candles
+    without timestamps). The still-forming last candle Kraken
+    returns is dropped when now is given, so a signal or backtest
+    trade never un-fires when that candle finishes differently."""
+    minutes = INTERVALS[normalize_interval(interval)]['kraken_minutes']
+    candles = list(candles or [])
+    if now is None:
+        return candles
+    return [c for c in candles
+            if c.get('time') is None
+            or c['time'] + minutes * 60 <= now]
+
+
+def backtest_saved_strategy(record, candles, coin=None,
+                            starting_cash=STARTING_CASH, now=None):
+    """Replay a saved strategy over the full candle window.
+
+    Unlike the Lab's 70/30 development/held-out split, this runs
+    the rule over every closed candle fetched (~720: about 2 years
+    daily, 30 days hourly), starting flat with `starting_cash`.
+    That window includes the period the Lab developed the strategy
+    on, so the result is a replay, not fresh out-of-sample proof.
+    Pure: no network, no portfolio changes. Returns the
+    backtest_strategy result plus name/coin/interval/description
+    and the candles actually used (for trade dates)."""
+    strategy, interval = _record_strategy(record)
+    used = closed_candles(candles, interval, now=now)
+    if len(used) < 3:
+        raise ValueError(
+            f"Not enough closed {interval} candles to backtest "
+            f"'{strategy['name']}' (got {len(used)}).")
+    result = backtest_strategy(used, strategy,
+                               starting_cash=starting_cash,
+                               interval=interval)
+    result.update({
+        'name': strategy['name'],
+        'coin': (str(coin).upper() if coin
+                 else (record.get('coin') if isinstance(record, dict)
+                       else None)),
+        'interval': interval,
+        'description': describe_strategy(strategy, interval),
+        'used_candles': used,
+        'dropped_forming': len(used) < len(list(candles or [])),
+    })
+    return result
+
+
+def format_saved_backtest(result):
+    """Plain-text readout of backtest_saved_strategy, shared by the
+    CLI and both GUIs so every surface shows identical numbers."""
+    coin = result.get('coin') or '?'
+    interval = result.get('interval') or 'hourly'
+    used = result.get('used_candles') or []
+    lines = [f"Backtest '{result['name']}' on {coin} "
+             f"({interval} candles)",
+             f"  {result['description']}"]
+    date_range = _candle_date_range(used)
+    window = f"{len(used)} {interval} candles"
+    if date_range:
+        window += f", {date_range}"
+    lines.append(f"  Window: {window} (full window, no 70/30 split"
+                 + (", still-forming candle excluded"
+                    if result.get('dropped_forming') else "")
+                 + ")")
+    end_state = ('still holding at the end'
+                 if result.get('still_holding')
+                 else 'flat at the end')
+    lines.append(
+        f"  Strategy: ${result['starting_cash']:,.2f} -> "
+        f"${result['final_value']:,.2f} "
+        f"({result['return_pct']:+.2f}%, {end_state})")
+    diff = result['return_pct'] - result['buy_hold_pct']
+    verdict = ('beat' if diff > 0 else
+               'trailed' if diff < 0 else 'matched')
+    lines.append(
+        f"  Buy-and-hold: ${result['buy_hold_value']:,.2f} "
+        f"({result['buy_hold_pct']:+.2f}%) — strategy {verdict} it "
+        f"by {abs(diff):.2f} points")
+    buys = sum(1 for t in result['trades'] if t['action'] == 'buy')
+    sells = result['trade_count'] - buys
+    lines.append(
+        f"  Max drawdown {result['max_drawdown_pct']:.1f}% · "
+        f"Sharpe {result['sharpe']:.2f} · "
+        f"{result['trade_count']} trades ({buys} buys, {sells} sells)")
+    if result['trades']:
+        lines.append('  Trades:')
+        for trade in result['trades']:
+            when = f"candle {trade['index'] + 1}"
+            stamp = None
+            if 0 <= trade['index'] < len(used):
+                stamp = used[trade['index']].get('time')
+            if stamp:
+                moment = datetime.datetime.fromtimestamp(stamp)
+                when = moment.strftime(
+                    '%Y-%m-%d' if interval == 'daily'
+                    else '%Y-%m-%d %H:%M')
+            lines.append(
+                f"    {when}  {trade['action'].upper():4s} at "
+                f"{format_price(trade['price'])} "
+                f"({trade.get('reason') or 'rule'})")
+    else:
+        lines.append('  No trades — the entry rule never fired '
+                     'in this window, so the cash sat still.')
+    lines.append(
+        '  Note: this replay includes the period the Lab '
+        'developed the strategy on; it is not fresh '
+        'out-of-sample evidence.')
+    return lines
+
+
 def activate_strategy(portfolio, record, coin, price):
     """Create (or reuse) the live run for a strategy on a coin.
 

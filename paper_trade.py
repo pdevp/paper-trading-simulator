@@ -2221,6 +2221,53 @@ def strategies_run_command(portfolio, args):
     print("  " + ai_strategy.strategy_status(run, price)['summary'])
 
 
+def strategies_backtest_command(portfolio, args):
+    """`strategies backtest <number> [COIN]`: replay a saved
+    strategy over the full candle window (no 70/30 split).
+
+    Read-only: fetches candles at the strategy's saved interval,
+    runs the same backtester the Lab used, prints return vs
+    buy-and-hold, drawdown, Sharpe, and every trade. The optional
+    coin replays the same rules on a different coin. Nothing in
+    the portfolio changes."""
+    import ai_strategy
+    if len(args) not in (2, 3):
+        print("Usage: python paper_trade.py strategies backtest "
+              "<number> [COIN]")
+        print("See saved strategies with: "
+              "python paper_trade.py strategies")
+        return
+    try:
+        record = ai_strategy.get_saved_strategy(portfolio, args[1])
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+    coin_map = get_coins(portfolio)
+    coin = (args[2].upper() if len(args) == 3
+            else str(record.get('coin')
+                     or default_coin(coin_map)).upper())
+    if coin not in coin_map:
+        print(f"Error: unknown coin '{coin}'. "
+              f"Coins: {', '.join(coin_map)}")
+        return
+    try:
+        interval = ai_strategy.normalize_interval(
+            record.get('interval') or 'hourly')
+        candles = fetch_candles(
+            coin,
+            interval=ai_strategy.INTERVALS[interval]
+            ['kraken_minutes'],
+            coin_map=coin_map)
+        result = ai_strategy.backtest_saved_strategy(
+            record, candles, coin=coin, now=time.time())
+    except (requests.exceptions.RequestException, KrakenError,
+            ai_strategy.LabError, ValueError) as e:
+        print(f"Error: {e}")
+        return
+    for line in ai_strategy.format_saved_backtest(result):
+        print(line)
+
+
 def strategies_status_command(portfolio):
     """`strategies status`: every live run vs buy-and-hold."""
     import ai_strategy
@@ -2273,12 +2320,16 @@ def strategies_command(portfolio, args):
     if args and args[0].lower() == 'run':
         strategies_run_command(portfolio, args)
         return
+    if args and args[0].lower() == 'backtest':
+        strategies_backtest_command(portfolio, args)
+        return
     if args and args[0].lower() == 'status' and len(args) == 1:
         strategies_status_command(portfolio)
         return
     if args:
         print("Usage: python paper_trade.py strategies "
-              "[run <number> [COIN] | status | delete <number>]")
+              "[run <number> [COIN] | backtest <number> [COIN] | "
+              "status | delete <number>]")
         return
     saved = ai_strategy.list_strategies(portfolio)
     if not saved:
@@ -2310,6 +2361,8 @@ def strategies_command(portfolio, args):
         print(f"     {record.get('description', '')}")
     print("Run one (approval-gated paper trade) with: "
           "python paper_trade.py strategies run <number> [COIN]")
+    print("Backtest one over the full window with: "
+          "python paper_trade.py strategies backtest <number> [COIN]")
     print("Live runs and P/L vs buy-and-hold: "
           "python paper_trade.py strategies status")
     print("Delete with: python paper_trade.py strategies delete <number>")
@@ -2409,7 +2462,8 @@ def main():
               "lab [COIN] [ollama|cloudflare|exaone|gemini] [rounds] "
               "[hourly|daily] [multi|single] [save-rank=N] "
               "<goal...> | "
-              "strategies [run <number> [COIN] | status | "
+              "strategies [run <number> [COIN] | "
+              "backtest <number> [COIN] | status | "
               "delete <number>]]")
         print(f"Coins: {', '.join(get_coins(portfolio))}")
 
