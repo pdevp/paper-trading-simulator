@@ -66,6 +66,7 @@ cd paper-trading-simulator
 | `python paper_trade.py backtest sweep BTC` | Rank fast/slow SMA combinations by backtest return |
 | `python paper_trade.py lab BTC ollama 3 "beat buy-and-hold, low drawdown"` | AI Strategy Lab on hourly candles (~30 days): AI proposes rule strategies, app backtests them |
 | `python paper_trade.py lab BTC cloudflare 5 daily "lose less in downtrends"` | Same, on daily candles (~2 years, several market regimes) |
+| `python paper_trade.py lab BTC cloudflare 5 15m "intraday momentum, few trades"` | Same, on 15-minute candles (~7.5 days; 1m/5m/30m also work) |
 | `python paper_trade.py strategies` | List saved Strategy Lab strategies (`strategies delete <n>` removes one) |
 | `python paper_trade.py strategies run 1` | Check saved strategy #1 against live prices; it proposes a paper trade, you approve or decline |
 | `python paper_trade.py strategies run 1 ETH` | Same, on ETH instead of the coin the strategy was saved from |
@@ -330,8 +331,12 @@ again with the same name replaces it. The GUI's **Lab** tab does the same — a 
 selector next to the **Save strategy #N** button keeps any rank,
 and stays enabled so several ranks can be saved from one board —
 with a goal box,
-backend dropdown, rounds selector, an Hourly/Daily candles
-selector, and a Multi-coin check checkbox (on by default),
+backend dropdown, rounds selector, a candles selector
+(1m/5m/15m/30m/Hourly/Daily — Kraken caps at ~720 candles,
+so 1m spans ~12 hours, 15m ~7.5 days, hourly ~30 days,
+daily ~2 years; minute runs judge on far less history, so
+treat them as intraday experiments, not proof), and a
+Multi-coin check checkbox (on by default),
 streaming progress while it runs.
 
 
@@ -463,7 +468,7 @@ you get a dark-themed window with:
   and compares with buy & hold, fees, drawdown, and Sharpe included;
   the Value tab charts your recorded portfolio value over time;
   the Lab tab runs the AI Strategy Lab (goal box, backend dropdown,
-  rounds and Hourly/Daily candles selectors, a multi-coin
+  rounds and 1m–Daily candles selectors, a multi-coin
   check checkbox, live progress with
   per-round accepted/rejected diagnostics, leaderboard with
   out-of-sample validation, a Save rank # selector with Save

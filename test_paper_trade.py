@@ -1698,7 +1698,7 @@ class TestLabDailyMode(StrategiesFileMixin, unittest.TestCase):
                             interval='daily')
         self.assertIn('Windows are in days, 2-200', prompts[0])
         self.assertIn('daily candles', prompts[0])
-        self.assertIn('Daily volatility', prompts[0])
+        self.assertIn('Per-candle volatility', prompts[0])
         self.assertNotIn('168', prompts[0])  # hourly examples gone
         self.assertEqual(result['interval'], 'daily')
         self.assertEqual(result['split']['interval'], 'daily')
@@ -2943,3 +2943,55 @@ class TestManualBuilder(unittest.TestCase):
                     'interval': 'daily'})
         self.assertEqual(record['coin'], 'ETH')
         self.assertEqual(len(saved), 1)
+
+
+class TestMinuteIntervals(unittest.TestCase):
+    def test_all_intervals_present(self):
+        self.assertEqual(
+            list(ai.INTERVALS),
+            ['1m', '5m', '15m', '30m', 'hourly', 'daily'])
+        self.assertEqual(ai.INTERVALS['15m']['kraken_minutes'], 15)
+        self.assertEqual(ai.normalize_interval('15M'), '15m')
+        self.assertEqual(ai.normalize_interval('Hourly'), 'hourly')
+        self.assertEqual(ai.normalize_interval('1h'), 'hourly')
+        with self.assertRaises(ai.LabError):
+            ai.normalize_interval('2m')
+
+    def test_window_cap_minute(self):
+        ok = {'name': 'X', 'entry': [
+            {'indicator': 'sma', 'window': 200, 'op': '>',
+             'compare_indicator': 'sma', 'compare_window': 50}],
+            'exit': [], 'stop_loss_pct': 5, 'position_pct': 50}
+        ai.validate_strategy(ok, '15m')
+        bad = dict(ok, entry=[dict(ok['entry'][0], window=201)])
+        with self.assertRaisesRegex(ValueError, '15-minute'):
+            ai.validate_strategy(bad, '15m')
+
+    def test_closed_candles_minute(self):
+        candles = [{'time': 0}, {'time': 900}, {'time': 1800}]
+        closed = ai.closed_candles(candles, '15m', now=1800)
+        self.assertEqual([c['time'] for c in closed], [0, 900])
+
+    def test_cli_parse_minute_token(self):
+        coin, backend, rounds, interval, multi, rank, goal = \
+            pt.parse_lab_args(
+                ['BTC', 'cloudflare', '5', '15m', 'fast', 'goal'],
+                pt.DEFAULT_COINS)
+        self.assertEqual(interval, '15m')
+        self.assertEqual(goal, 'fast goal')
+
+    def test_lab_run_minute_fake_backend(self):
+        candles = [{'time': i * 900, 'open': 100 + i * 0.1,
+                    'high': 101 + i * 0.1, 'low': 99 + i * 0.1,
+                    'close': 100 + i * 0.1, 'volume': 10}
+                   for i in range(721)]
+        reply = ('[{"name": "Fast", "entry": [{"indicator": '
+                 '"rsi", "window": 14, "op": "<", "value": 90}], '
+                 '"exit": [{"indicator": "rsi", "window": 14, '
+                 '"op": ">", "value": 95}], "stop_loss_pct": 5, '
+                 '"position_pct": 50}]')
+        result = ai.run_lab('test', 'BTC', candles, rounds=1,
+                            interval='15m',
+                            chat_fn=lambda *a, **k: reply)
+        self.assertEqual(result['interval'], '15m')
+        self.assertTrue(result['leaderboard'])

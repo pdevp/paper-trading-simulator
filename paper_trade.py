@@ -2084,14 +2084,15 @@ def backtest_command(portfolio, args):
 
 
 def parse_lab_args(args, coin_map):
-    """Parse `lab [COIN] [backend] [rounds] [hourly|daily]
+    """Parse `lab [COIN] [backend] [rounds] [interval]
     [multi|single] [save-rank=N] goal...`.
 
     Returns (coin, backend, rounds, interval, multi, save_rank,
     goal). Coin/backend/rounds/interval/multi/save-rank may appear
     in any order before the goal; everything else is goal text.
-    Interval defaults to 'hourly' (~30 days of candles); 'daily'
-    uses ~2 years. Multi-coin validation defaults ON ('multi');
+    Interval is 1m/5m/15m/30m/hourly/daily, default 'hourly'
+    (~30 days of candles); Kraken caps at ~720 candles, so 1m
+    spans ~12 hours and 'daily' ~2 years. Multi-coin validation defaults ON ('multi');
     the token 'single' turns it off. 'save-rank=N' saves
     leaderboard rank N after the run instead of prompting about
     the top strategy (the best generalizer is not always #1);
@@ -2581,7 +2582,8 @@ def main():
               "value-history | backtest [COIN] [fast_hours] [slow_hours] | "
               "backtest rsi [COIN] | backtest sweep [COIN] | "
               "lab [COIN] [ollama|cloudflare|exaone|gemini] [rounds] "
-              "[hourly|daily] [multi|single] [save-rank=N] "
+              "[1m|5m|15m|30m|hourly|daily] [multi|single] "
+              "[save-rank=N] "
               "<goal...> | "
               "strategies [run <number> [COIN] | "
               "backtest <number> [COIN] | status | "

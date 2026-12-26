@@ -727,12 +727,13 @@ class PaperTradeCTkApp(ctk.CTk):
         self.lab_rounds_menu.set('3')
         self.lab_rounds_menu.pack(side='left', padx=(0, GAP))
         self._label(row, 'Candles').pack(side='left', padx=(0, 6))
-        # Hourly = ~30 days of candles; Daily = ~2 years.
+        # Kraken caps at ~720 candles: 1m = ~12h, 15m = ~7.5d,
+        # Hourly = ~30 days, Daily = ~2 years.
         self.lab_interval_menu = self._menu(
-            row, ['Hourly', 'Daily'], width=92)
+            row, ['1m', '5m', '15m', '30m', 'Hourly', 'Daily'], width=84)
         self.lab_interval_menu.set('Hourly')
         self.lab_interval_menu.pack(side='left', padx=(0, GAP_SM))
-        self._label(row, '(~30d / ~2y)', size=10,
+        self._label(row, '(1m~12h … Daily~2y)', size=10,
                     color=MUTED).pack(side='left')
         btn_row = ctk.CTkFrame(form, fg_color='transparent')
         btn_row.grid(row=3, column=0, columnspan=8, sticky='ew',
@@ -830,7 +831,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self.builder_coin.pack(side='left', padx=(0, GAP_SM))
         self._label(top, 'Candles').pack(side='left', padx=(0, 6))
         self.builder_interval = self._menu(
-            top, ['Daily', 'Hourly'], width=84)
+            top, ['1m', '5m', '15m', '30m', 'Hourly', 'Daily'], width=84)
         self.builder_interval.set('Daily')
         self.builder_interval.pack(side='left')
         self.builder_entry_rows = []
@@ -894,7 +895,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self._builder_show(
             'Fill the form, then Preview to check the rule in '
             'plain English, Backtest to replay it on ~2 years of '
-            'daily candles (or ~30 days hourly), and Save '
+            'candles at the chosen interval, and Save '
             'strategy to add it to your saved list. Saved '
             'strategies stay private in strategies.json.')
 
@@ -1365,7 +1366,8 @@ class PaperTradeCTkApp(ctk.CTk):
                 'multi-coin check also tests the top strategies',
                 "on 5 other coins' held-out data.",
                 '',
-                'Candles: Hourly = ~30 days; Daily = ~2 years',
+                'Candles: 1m ~12h, 5m ~2.5d, 15m ~7.5d, 30m ~15d,',
+                'Hourly ~30 days; Daily ~2 years',
                 '(several market regimes — the sterner test).',
                 '',
                 'Pick a coin in the trade panel, write a goal, '

@@ -439,17 +439,19 @@ class PaperTradeApp:
         rounds_menu.pack(side='left', padx=(0, 6))
         tk.Label(lab_row, text="Candles", bg=PANEL, fg=FG,
                  font=("Segoe UI", 10)).pack(side='left', padx=(0, 4))
-        # Hourly = ~30 days of candles; Daily = ~2 years. Hourly
-        # stays the default so nothing changes unless chosen.
+        # Kraken caps at ~720 candles: 1m = ~12h, 15m = ~7.5d,
+        # Hourly = ~30 days, Daily = ~2 years. Hourly stays the
+        # default so nothing changes unless chosen.
         self.lab_interval_var = tk.StringVar(value='Hourly')
-        interval_menu = tk.OptionMenu(lab_row, self.lab_interval_var,
-                                      'Hourly', 'Daily')
+        interval_menu = tk.OptionMenu(
+            lab_row, self.lab_interval_var,
+            '1m', '5m', '15m', '30m', 'Hourly', 'Daily')
         interval_menu.config(bg=BG, fg=FG, relief='flat',
                              font=("Segoe UI", 9),
                              activebackground=ACCENT)
         interval_menu['menu'].config(bg=PANEL, fg=FG)
         interval_menu.pack(side='left', padx=(0, 6))
-        tk.Label(lab_row, text="(Hourly ~30d, Daily ~2y)",
+        tk.Label(lab_row, text="(1m~12h … Daily~2y)",
                  bg=PANEL, fg=MUTED,
                  font=("Segoe UI", 9)).pack(side='left')
         # Buttons on their own row: with the Candles selector added,

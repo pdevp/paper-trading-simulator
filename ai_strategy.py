@@ -145,21 +145,57 @@ MAX_WINDOW = 336  # hourly cap (2 weeks); see INTERVALS for daily
 # the window cap is 200 days (the classic SMA200) — the development
 # slice is ~504 candles either way.
 INTERVALS = {
+    '1m': {'unit': 'minutes', 'unit_singular': 'minute',
+           'label': '1m', 'span': '~12 hours',
+           'max_window': 200, 'periods_per_year': 60 * 24 * 365,
+           'kraken_minutes': 1},
+    '5m': {'unit': '5-minute candles',
+           'unit_singular': '5-minute candle',
+           'label': '5m', 'span': '~2.5 days',
+           'max_window': 200,
+           'periods_per_year': 12 * 24 * 365,
+           'kraken_minutes': 5},
+    '15m': {'unit': '15-minute candles',
+            'unit_singular': '15-minute candle',
+            'label': '15m', 'span': '~7.5 days',
+            'max_window': 200,
+            'periods_per_year': 4 * 24 * 365,
+            'kraken_minutes': 15},
+    '30m': {'unit': '30-minute candles',
+            'unit_singular': '30-minute candle',
+            'label': '30m', 'span': '~15 days',
+            'max_window': 200,
+            'periods_per_year': 2 * 24 * 365,
+            'kraken_minutes': 30},
     'hourly': {'unit': 'hours', 'unit_singular': 'hour',
+               'label': 'Hourly', 'span': '~30 days',
                'max_window': 336, 'periods_per_year': 24 * 365,
                'kraken_minutes': 60},
     'daily': {'unit': 'days', 'unit_singular': 'day',
+              'label': 'Daily', 'span': '~2 years',
               'max_window': 200, 'periods_per_year': 365,
               'kraken_minutes': 1440},
 }
+INTERVAL_LABELS = {spec['label']: name
+                   for name, spec in INTERVALS.items()}
+_INTERVAL_ALIASES = {'1min': '1m', 'minute': '1m', '5min': '5m',
+                     '15min': '15m', '30min': '30m',
+                     '60m': 'hourly', '1h': 'hourly',
+                     'hour': 'hourly', '1d': 'daily',
+                     'day': 'daily'}
 
 
 def normalize_interval(interval):
-    """'hourly' or 'daily' (default hourly); LabError otherwise."""
+    """Canonical interval name (default hourly); LabError otherwise.
+
+    Accepts '1m'/'5m'/'15m'/'30m'/'hourly'/'daily' plus GUI labels
+    ('Hourly') and a few aliases ('1h', '60m', '1d')."""
     name = str(interval or 'hourly').strip().lower()
+    name = _INTERVAL_ALIASES.get(name, name)
     if name not in INTERVALS:
-        raise LabError(f"Unknown lab interval '{interval}'. "
-                       f"Choose 'hourly' or 'daily'.")
+        raise LabError(
+            f"Unknown lab interval '{interval}'. Choose one of: "
+            f"{', '.join(INTERVALS)}.")
     return name
 
 
@@ -373,9 +409,12 @@ def _describe_condition(condition, interval='hourly'):
         if indicator == 'volume_ratio':
             # The average is over the condition's own window, in
             # candles — say so in the interval's unit.
-            if normalize_interval(interval) == 'daily':
-                return f'volume vs its {window}-day average'
-            return f'volume vs its {window}h average'
+            name = normalize_interval(interval)
+            if name == 'hourly':
+                return f'volume vs its {window}h average'
+            spec = INTERVALS[name]
+            return (f"volume vs its {window}-"
+                    f"{spec['unit_singular']} average")
         return f'{indicator.upper()}({window})'
 
     left = label(condition['indicator'], condition.get('window'))
@@ -1036,7 +1075,7 @@ def _rule_schema(interval='hourly'):
     units, with examples that are valid under its window cap."""
     interval = normalize_interval(interval)
     spec = INTERVALS[interval]
-    if interval == 'daily':
+    if interval != 'hourly':
         price_example = ('{"indicator": "price", "op": ">", '
                          '"compare_indicator": "sma", '
                          '"compare_window": 50}')
@@ -1087,16 +1126,20 @@ def _data_summary(coin, candles, interval='hourly'):
     variance = (sum((r - mean) ** 2 for r in returns) / (len(returns) - 1)
                 if len(returns) > 1 else 0.0)
     vol = math.sqrt(variance) * 100
-    if interval == 'daily':
-        span = f"~{len(candles) / 365:.1f} years"
-        vol_label = 'Daily'
+    spec = INTERVALS[interval]
+    minutes = spec['kraken_minutes'] * len(candles)
+    if minutes < 60 * 48:
+        span = f"~{minutes / 60:.1f} hours"
+    elif minutes < 60 * 24 * 60:
+        span = f"~{minutes / (60 * 24):.1f} days"
     else:
-        span = f"~{len(candles) / 24:.0f} days"
-        vol_label = 'Hourly'
-    return (f"{coin}, {len(candles)} {interval} candles "
+        span = f"~{minutes / (60 * 24 * 365):.1f} years"
+    label = interval if interval in ('hourly', 'daily') \
+        else spec['label']
+    return (f"{coin}, {len(candles)} {label} candles "
             f"({span}) of development data. "
             f"Price {closes[0]:g} -> {closes[-1]:g} ({change:+.1f}%). "
-            f"{vol_label} volatility ~{vol:.2f}%. "
+            f"Per-candle volatility ~{vol:.2f}%. "
             f"Buy-and-hold over this period returns about {change:+.1f}% "
             f"before fees. Fees are 0.26% per trade.")
 
