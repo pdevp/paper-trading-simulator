@@ -170,8 +170,8 @@ def load_strategies(portfolio=None, portfolio_path=None, path=None):
             save_strategies(list(legacy), path=path)
             print(f'Moved {len(legacy)} saved '
                   f"{'strategy' if len(legacy) == 1 else 'strategies'} "
-                  f'from portfolio.json to {path} — commit that file '
-                  f'to git to back them up.')
+                  f'from portfolio.json to {path} — keep that file '
+                  f'private; back it up somewhere safe.')
             return list(legacy)
         return []
     if legacy and path not in _strategies_warned:
@@ -220,8 +220,8 @@ def save_portfolio(portfolio, path='portfolio.json'):
             save_strategies(list(legacy), path=target)
             print(f'Moved {len(legacy)} saved '
                   f"{'strategy' if len(legacy) == 1 else 'strategies'} "
-                  f'from portfolio.json to {target} — commit that '
-                  f'file to git to back them up.')
+                  f'from portfolio.json to {target} — keep that '
+                  f'file private; back it up somewhere safe.')
     _atomic_write_json(normalize_portfolio(portfolio), path)
 
 

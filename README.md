@@ -313,9 +313,9 @@ The CLI offers to save the winning strategy — or, with the
 `save-rank=N` token before the goal, saves leaderboard rank N
 directly with no prompt (the best generalizer by multi-coin median
 is not always #1). Saved strategy **definitions** live in
-`strategies.json` beside `portfolio.json` — pretty-printed and
-meant to be committed to git, so your keepers are backed up with
-the code (only `strategies.json.bak`/`.tmp` are git-ignored).
+`strategies.json` beside `portfolio.json` — pretty-printed,
+git-ignored like `portfolio.json`, so strategies stay private
+on your machine; back the file up somewhere safe yourself.
 They are listed by `strategies`
 with their interval (strategies saved before daily mode existed show
 as hourly) and their multi-coin summary when the run checked other
@@ -497,7 +497,9 @@ file, then swapped into place) and the previous good copy is kept as
 program recovers from that backup instead of crashing.
 `portfolio.json` is listed in `.gitignore`, so
 your portfolio stays on your own machine and is never committed;
-`strategies.json` is deliberately **not** ignored — commit it.
+`strategies.json` is git-ignored on purpose: the repo is public
+and strategies stay private. Back the file up somewhere safe
+(e.g. your own Drive) — git will not do it for you.
 Older versions kept definitions inside `portfolio.json`; on first
 run they are moved into `strategies.json` automatically (you will
 see a "Moved N saved strategies..." message) and removed from
