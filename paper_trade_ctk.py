@@ -730,10 +730,11 @@ class PaperTradeCTkApp(ctk.CTk):
         # Kraken caps at ~720 candles: 1m = ~12h, 15m = ~7.5d,
         # Hourly = ~30 days, Daily = ~2 years.
         self.lab_interval_menu = self._menu(
-            row, ['1m', '5m', '15m', '30m', 'Hourly', 'Daily'], width=84)
+            row, ['1m', '5m', '15m', '30m', 'Hourly', '4h', 'Daily',
+                    'Weekly', '15d'], width=84)
         self.lab_interval_menu.set('Hourly')
         self.lab_interval_menu.pack(side='left', padx=(0, GAP_SM))
-        self._label(row, '(1m~12h … Daily~2y)', size=10,
+        self._label(row, '(1m~12h … Weekly~13y)', size=10,
                     color=MUTED).pack(side='left')
         btn_row = ctk.CTkFrame(form, fg_color='transparent')
         btn_row.grid(row=3, column=0, columnspan=8, sticky='ew',
@@ -831,7 +832,8 @@ class PaperTradeCTkApp(ctk.CTk):
         self.builder_coin.pack(side='left', padx=(0, GAP_SM))
         self._label(top, 'Candles').pack(side='left', padx=(0, 6))
         self.builder_interval = self._menu(
-            top, ['1m', '5m', '15m', '30m', 'Hourly', 'Daily'], width=84)
+            top, ['1m', '5m', '15m', '30m', 'Hourly', '4h', 'Daily',
+                    'Weekly', '15d'], width=84)
         self.builder_interval.set('Daily')
         self.builder_interval.pack(side='left')
         self.builder_entry_rows = []
@@ -1367,7 +1369,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 "on 5 other coins' held-out data.",
                 '',
                 'Candles: 1m ~12h, 5m ~2.5d, 15m ~7.5d, 30m ~15d,',
-                'Hourly ~30 days; Daily ~2 years',
+                'Hourly ~30d, 4h ~120d, Daily ~2y, Weekly/15d ~13y',
                 '(several market regimes — the sterner test).',
                 '',
                 'Pick a coin in the trade panel, write a goal, '

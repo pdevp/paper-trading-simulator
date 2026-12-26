@@ -171,10 +171,26 @@ INTERVALS = {
                'label': 'Hourly', 'span': '~30 days',
                'max_window': 336, 'periods_per_year': 24 * 365,
                'kraken_minutes': 60},
+    '4h': {'unit': '4-hour candles',
+           'unit_singular': '4-hour candle',
+           'label': '4h', 'span': '~120 days',
+           'max_window': 200,
+           'periods_per_year': 6 * 365,
+           'kraken_minutes': 240},
     'daily': {'unit': 'days', 'unit_singular': 'day',
               'label': 'Daily', 'span': '~2 years',
               'max_window': 200, 'periods_per_year': 365,
               'kraken_minutes': 1440},
+    'weekly': {'unit': 'weeks', 'unit_singular': 'week',
+               'label': 'Weekly', 'span': '~13 years',
+               'max_window': 100, 'periods_per_year': 52,
+               'kraken_minutes': 10080},
+    '15d': {'unit': '15-day candles',
+            'unit_singular': '15-day candle',
+            'label': '15d', 'span': '~13 years',
+            'max_window': 50,
+            'periods_per_year': 365 / 15,
+            'kraken_minutes': 21600},
 }
 INTERVAL_LABELS = {spec['label']: name
                    for name, spec in INTERVALS.items()}
@@ -182,7 +198,8 @@ _INTERVAL_ALIASES = {'1min': '1m', 'minute': '1m', '5min': '5m',
                      '15min': '15m', '30min': '30m',
                      '60m': 'hourly', '1h': 'hourly',
                      'hour': 'hourly', '1d': 'daily',
-                     'day': 'daily'}
+                     'day': 'daily', '1w': 'weekly',
+                     'week': 'weekly'}
 
 
 def normalize_interval(interval):

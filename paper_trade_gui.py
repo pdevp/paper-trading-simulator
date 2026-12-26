@@ -445,13 +445,14 @@ class PaperTradeApp:
         self.lab_interval_var = tk.StringVar(value='Hourly')
         interval_menu = tk.OptionMenu(
             lab_row, self.lab_interval_var,
-            '1m', '5m', '15m', '30m', 'Hourly', 'Daily')
+            '1m', '5m', '15m', '30m', 'Hourly', '4h',
+            'Daily', 'Weekly', '15d')
         interval_menu.config(bg=BG, fg=FG, relief='flat',
                              font=("Segoe UI", 9),
                              activebackground=ACCENT)
         interval_menu['menu'].config(bg=PANEL, fg=FG)
         interval_menu.pack(side='left', padx=(0, 6))
-        tk.Label(lab_row, text="(1m~12h … Daily~2y)",
+        tk.Label(lab_row, text="(1m~12h … Weekly~13y)",
                  bg=PANEL, fg=MUTED,
                  font=("Segoe UI", 9)).pack(side='left')
         # Buttons on their own row: with the Candles selector added,

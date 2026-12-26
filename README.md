@@ -332,9 +332,10 @@ selector next to the **Save strategy #N** button keeps any rank,
 and stays enabled so several ranks can be saved from one board —
 with a goal box,
 backend dropdown, rounds selector, a candles selector
-(1m/5m/15m/30m/Hourly/Daily — Kraken caps at ~720 candles,
-so 1m spans ~12 hours, 15m ~7.5 days, hourly ~30 days,
-daily ~2 years; minute runs judge on far less history, so
+(1m/5m/15m/30m/Hourly/4h/Daily/Weekly/15d — Kraken caps
+at ~720 candles, so 1m spans ~12 hours, 15m ~7.5 days,
+hourly ~30 days, daily ~2 years, and Weekly/15d reach
+back to 2013 (~13 years, every BTC cycle); minute runs judge on far less history, so
 treat them as intraday experiments, not proof), and a
 Multi-coin check checkbox (on by default),
 streaming progress while it runs.
@@ -468,7 +469,7 @@ you get a dark-themed window with:
   and compares with buy & hold, fees, drawdown, and Sharpe included;
   the Value tab charts your recorded portfolio value over time;
   the Lab tab runs the AI Strategy Lab (goal box, backend dropdown,
-  rounds and 1m–Daily candles selectors, a multi-coin
+  rounds and 1m–15d candles selectors, a multi-coin
   check checkbox, live progress with
   per-round accepted/rejected diagnostics, leaderboard with
   out-of-sample validation, a Save rank # selector with Save

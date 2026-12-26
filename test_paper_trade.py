@@ -2949,7 +2949,8 @@ class TestMinuteIntervals(unittest.TestCase):
     def test_all_intervals_present(self):
         self.assertEqual(
             list(ai.INTERVALS),
-            ['1m', '5m', '15m', '30m', 'hourly', 'daily'])
+            ['1m', '5m', '15m', '30m', 'hourly', '4h', 'daily',
+             'weekly', '15d'])
         self.assertEqual(ai.INTERVALS['15m']['kraken_minutes'], 15)
         self.assertEqual(ai.normalize_interval('15M'), '15m')
         self.assertEqual(ai.normalize_interval('Hourly'), 'hourly')
@@ -2995,3 +2996,26 @@ class TestMinuteIntervals(unittest.TestCase):
                             chat_fn=lambda *a, **k: reply)
         self.assertEqual(result['interval'], '15m')
         self.assertTrue(result['leaderboard'])
+
+
+class TestLongIntervals(unittest.TestCase):
+    def test_long_intervals(self):
+        self.assertEqual(ai.INTERVALS['weekly']['kraken_minutes'],
+                         10080)
+        self.assertEqual(ai.normalize_interval('Weekly'), 'weekly')
+        self.assertEqual(ai.normalize_interval('1w'), 'weekly')
+        self.assertEqual(ai.normalize_interval('15d'), '15d')
+        coin, backend, rounds, interval, multi, rank, goal = \
+            pt.parse_lab_args(['BTC', 'weekly', 'slow', 'trend'],
+                              pt.DEFAULT_COINS)
+        self.assertEqual(interval, 'weekly')
+
+    def test_weekly_window_cap(self):
+        ok = {'name': 'X', 'entry': [
+            {'indicator': 'sma', 'window': 50, 'op': '>',
+             'compare_indicator': 'sma', 'compare_window': 20}],
+            'exit': [], 'stop_loss_pct': 20, 'position_pct': 85}
+        ai.validate_strategy(ok, 'weekly')
+        bad = dict(ok, entry=[dict(ok['entry'][0], window=101)])
+        with self.assertRaisesRegex(ValueError, 'weeks'):
+            ai.validate_strategy(bad, 'weekly')
