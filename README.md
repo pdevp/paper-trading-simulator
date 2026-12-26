@@ -319,7 +319,14 @@ on your machine; back the file up somewhere safe yourself.
 They are listed by `strategies`
 with their interval (strategies saved before daily mode existed show
 as hourly) and their multi-coin summary when the run checked other
-coins. The GUI's **Lab** tab does the same — a **Save rank #**
+coins. The GUI's **Strategy Builder** tab lets you create a strategy by hand —
+name, coin, candles, up to 4 entry conditions (ALL must hold)
+and 4 exit conditions (ANY sells) picked from dropdowns of all
+indicators/operators, position % and optional stops — with
+**Preview** (plain-English check), **Backtest** (replay before
+saving) and **Save strategy**. Same validator as AI proposals,
+so invalid combinations are rejected with the reason. Saving
+again with the same name replaces it. The GUI's **Lab** tab does the same — a **Save rank #**
 selector next to the **Save strategy #N** button keeps any rank,
 and stays enabled so several ranks can be saved from one board —
 with a goal box,

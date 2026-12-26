@@ -1825,6 +1825,63 @@ def _saved_list(saved):
     return saved
 
 
+def build_manual_strategy(name, entry_rows, exit_rows,
+                          position_pct=50, stop_loss_pct=None,
+                          take_profit_pct=None,
+                          trailing_stop_pct=None,
+                          interval='hourly'):
+    """Build+validate a strategy from GUI form rows.
+
+    Each row is a dict of strings/numbers: indicator, window, op,
+    compare ('number' or an indicator name), value (number text or
+    the other indicator's window). Blank optional stops = off.
+    Raises ValueError with a user-facing message."""
+    def num(text, label):
+        try:
+            value = float(str(text).strip())
+        except (TypeError, ValueError):
+            raise ValueError(
+                f'{label} must be a number (got {text!r}).') from None
+        return int(value) if value == int(value) else value
+
+    def condition(row, where):
+        indicator = str(row.get('indicator') or '').strip()
+        op = str(row.get('op') or '').strip()
+        compare = str(row.get('compare') or 'number').strip()
+        cond = {'indicator': indicator, 'op': op}
+        if indicator in WINDOWED:
+            cond['window'] = num(row.get('window'),
+                                 f'{where} {indicator} window')
+        if compare == 'number':
+            cond['value'] = num(row.get('value'),
+                                f'{where} comparison value')
+        else:
+            cond['compare_indicator'] = compare
+            if compare in WINDOWED:
+                cond['compare_window'] = num(
+                    row.get('value'),
+                    f'{where} {compare} window')
+        return cond
+
+    def optional_pct(text, label):
+        if text is None or str(text).strip() == '':
+            return None
+        return num(text, label)
+
+    strategy = {
+        'name': str(name or '').strip(),
+        'entry': [condition(r, 'Entry') for r in entry_rows],
+        'exit': [condition(r, 'Exit') for r in exit_rows],
+        'position_pct': num(position_pct, 'Position %'),
+        'stop_loss_pct': optional_pct(stop_loss_pct, 'Stop-loss %'),
+        'take_profit_pct': optional_pct(take_profit_pct,
+                                        'Take-profit %'),
+        'trailing_stop_pct': optional_pct(trailing_stop_pct,
+                                          'Trailing stop %'),
+    }
+    return validate_strategy(strategy, interval)
+
+
 def save_strategy(saved, entry):
     """Save a leaderboard entry (or bare strategy) into the saved list.
 

@@ -2879,3 +2879,67 @@ class TestStrategiesFile(StrategiesFileMixin, unittest.TestCase):
         with self.assertRaises(ValueError):
             ai.delete_strategy(saved, 1, portfolio)
         self.assertEqual(len(saved), 1)
+
+
+class TestManualBuilder(unittest.TestCase):
+    """GUI Builder form rows -> validated strategy."""
+
+    def test_builds_cross_and_number_conditions(self):
+        strategy = ai.build_manual_strategy(
+            'Mine',
+            [{'indicator': 'sma', 'window': '20',
+              'op': 'crosses_above', 'compare': 'sma',
+              'value': '100'},
+             {'indicator': 'adx', 'window': '14', 'op': '>',
+              'compare': 'number', 'value': '25'}],
+            [{'indicator': 'rsi', 'window': '14', 'op': '>',
+              'compare': 'number', 'value': '65'}],
+            position_pct='85', stop_loss_pct='8',
+            take_profit_pct='', trailing_stop_pct='4',
+            interval='daily')
+        self.assertEqual(strategy['name'], 'Mine')
+        self.assertEqual(strategy['entry'][0]['compare_window'], 100)
+        self.assertIsNone(strategy['take_profit_pct'])
+        self.assertIn('ADX(14) above 25',
+                      ai.describe_strategy(strategy, 'daily'))
+
+    def test_price_needs_no_window(self):
+        strategy = ai.build_manual_strategy(
+            'Breakout',
+            [{'indicator': 'price', 'window': '',
+              'op': 'crosses_above', 'compare': 'donchian_high',
+              'value': '20'}],
+            [{'indicator': 'price', 'window': '',
+              'op': 'crosses_below', 'compare': 'donchian_low',
+              'value': '10'}],
+            position_pct=50, interval='daily')
+        self.assertNotIn('window', strategy['entry'][0])
+
+    def test_bad_number_and_bad_scale_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'must be a number'):
+            ai.build_manual_strategy(
+                'X', [{'indicator': 'rsi', 'window': 'abc',
+                       'op': '<', 'compare': 'number',
+                       'value': '30'}],
+                [], position_pct=50, stop_loss_pct=8)
+        with self.assertRaisesRegex(ValueError, 'no fixed scale'):
+            ai.build_manual_strategy(
+                'X', [{'indicator': 'obv', 'window': '10',
+                       'op': '>', 'compare': 'number',
+                       'value': '5'}],
+                [], position_pct=50, stop_loss_pct=8)
+
+    def test_save_round_trip_via_save_strategy(self):
+        strategy = ai.build_manual_strategy(
+            'Mine',
+            [{'indicator': 'rsi', 'window': '14', 'op': '<',
+              'compare': 'number', 'value': '30'}],
+            [{'indicator': 'rsi', 'window': '14', 'op': '>',
+              'compare': 'number', 'value': '65'}],
+            position_pct=50, stop_loss_pct=8, interval='daily')
+        saved = []
+        record = ai.save_strategy(
+            saved, {'strategy': strategy, 'coin': 'ETH',
+                    'interval': 'daily'})
+        self.assertEqual(record['coin'], 'ETH')
+        self.assertEqual(len(saved), 1)

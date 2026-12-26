@@ -106,7 +106,8 @@ STREAM_DRAIN_MS = 250    # apply streamed ticks 4x/second
 
 TAB_NAMES = {'history': 'History', 'report': 'Report',
              'orders': 'Orders', 'alerts': 'Alerts', 'coins': 'Coins',
-             'backtest': 'Backtest', 'value': 'Value', 'lab': 'Lab'}
+             'backtest': 'Backtest', 'value': 'Value', 'lab': 'Lab',
+             'builder': 'Strategy Builder'}
 
 
 class PaperTradeCTkApp(ctk.CTk):
@@ -615,6 +616,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self.value_canvas.bind('<Configure>',
                                lambda _e: self.draw_value_chart())
         self._build_lab_tab(self.tabs.tab('Lab'))
+        self._build_builder_tab(self.tabs.tab('Strategy Builder'))
         self.tabs.set('History')
 
     def _action_tab(self, view, hint):
@@ -803,6 +805,259 @@ class PaperTradeCTkApp(ctk.CTk):
                  pady=(GAP_SM, GAP))
         self._bind_copy(box)
         self.boxes['lab'] = box
+
+    # ---------- manual strategy builder ----------
+
+    def _build_builder_tab(self, tab):
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+        form = ctk.CTkScrollableFrame(tab, fg_color='transparent',
+                                      height=330)
+        form.grid(row=0, column=0, sticky='ew', padx=GAP,
+                  pady=(GAP_SM, 2))
+        form.grid_columnconfigure(0, weight=1)
+        self._label(form, 'Create your own strategy — no AI, '
+                          'no JSON editing:', bold=True).grid(
+                              row=0, column=0, sticky='w')
+        top = ctk.CTkFrame(form, fg_color='transparent')
+        top.grid(row=1, column=0, sticky='ew', pady=(6, GAP_SM))
+        self._label(top, 'Name').pack(side='left', padx=(0, 6))
+        self.builder_name = self._entry(top, width=170)
+        self.builder_name.insert(0, 'My Strategy')
+        self.builder_name.pack(side='left', padx=(0, GAP_SM))
+        self._label(top, 'Coin').pack(side='left', padx=(0, 6))
+        self.builder_coin = self._menu(top, ['BTC'], width=76)
+        self.builder_coin.pack(side='left', padx=(0, GAP_SM))
+        self._label(top, 'Candles').pack(side='left', padx=(0, 6))
+        self.builder_interval = self._menu(
+            top, ['Daily', 'Hourly'], width=84)
+        self.builder_interval.set('Daily')
+        self.builder_interval.pack(side='left')
+        self.builder_entry_rows = []
+        self.builder_exit_rows = []
+        self._label(form, 'Buy when ALL of these hold:',
+                    bold=True).grid(row=2, column=0, sticky='w')
+        self.builder_entry_frame = ctk.CTkFrame(
+            form, fg_color='transparent')
+        self.builder_entry_frame.grid(row=3, column=0, sticky='ew')
+        self._builder_add_row('entry', 'sma', '20', 'crosses_above',
+                              'sma', '100')
+        self._button(form, '+ entry condition',
+                     lambda: self._builder_add_row('entry'),
+                     width=140).grid(row=4, column=0, sticky='w',
+                                     pady=(2, GAP_SM))
+        self._label(form, 'Sell when ANY of these hold:',
+                    bold=True).grid(row=5, column=0, sticky='w')
+        self.builder_exit_frame = ctk.CTkFrame(
+            form, fg_color='transparent')
+        self.builder_exit_frame.grid(row=6, column=0, sticky='ew')
+        self._builder_add_row('exit', 'sma', '20', 'crosses_below',
+                              'sma', '100')
+        self._button(form, '+ exit condition',
+                     lambda: self._builder_add_row('exit'),
+                     width=140).grid(row=7, column=0, sticky='w',
+                                     pady=(2, GAP_SM))
+        nums = ctk.CTkFrame(form, fg_color='transparent')
+        nums.grid(row=8, column=0, sticky='ew', pady=(0, GAP_SM))
+        self.builder_nums = {}
+        for label, key, default in (
+                ('Position %', 'position', '85'),
+                ('Stop-loss %', 'stop', '8'),
+                ('Take-profit %', 'take', ''),
+                ('Trailing %', 'trail', '4')):
+            self._label(nums, label).pack(side='left', padx=(0, 4))
+            entry = self._entry(nums, width=52)
+            entry.insert(0, default)
+            entry.pack(side='left', padx=(0, GAP_SM))
+            self.builder_nums[key] = entry
+        self._label(form, 'Blank stop = off. Each condition row: '
+                          'indicator, window, operator, compare '
+                          'with (number or indicator), value/window.',
+                    size=11, color=MUTED).grid(
+                        row=9, column=0, sticky='w')
+        btns = ctk.CTkFrame(form, fg_color='transparent')
+        btns.grid(row=10, column=0, sticky='ew', pady=(GAP_SM, 2))
+        self._button(btns, 'Preview', self.gui_builder_preview,
+                     width=84).pack(side='left', padx=(0, GAP_SM))
+        self.builder_backtest_btn = self._button(
+            btns, 'Backtest', self.gui_builder_backtest, width=92)
+        self.builder_backtest_btn.pack(side='left', padx=(0, GAP_SM))
+        self._button(btns, 'Save strategy', self.gui_builder_save,
+                     accent=True, width=118).pack(side='left')
+        box = ctk.CTkTextbox(tab, font=MONO, wrap='word',
+                             fg_color='#191d25', corner_radius=8,
+                             border_spacing=8, text_color=FG)
+        box.grid(row=1, column=0, sticky='nsew', padx=GAP,
+                 pady=(GAP_SM, GAP))
+        self._bind_copy(box)
+        self.boxes['builder'] = box
+        self._builder_show(
+            'Fill the form, then Preview to check the rule in '
+            'plain English, Backtest to replay it on ~2 years of '
+            'daily candles (or ~30 days hourly), and Save '
+            'strategy to add it to your saved list. Saved '
+            'strategies stay private in strategies.json.')
+
+    def _builder_add_row(self, kind, indicator='rsi', window='14',
+                         op='<', compare='number', value='30'):
+        rows = (self.builder_entry_rows if kind == 'entry'
+                else self.builder_exit_rows)
+        if len(rows) >= 4:
+            self.set_status(f'At most 4 {kind} conditions.', RED)
+            return
+        frame = (self.builder_entry_frame if kind == 'entry'
+                 else self.builder_exit_frame)
+        row = ctk.CTkFrame(frame, fg_color='transparent')
+        row.pack(fill='x', pady=2)
+        ind = self._menu(row, list(ai_strategy.INDICATORS),
+                         width=128)
+        ind.set(indicator)
+        ind.pack(side='left', padx=(0, 4))
+        win = self._entry(row, width=52)
+        win.insert(0, window)
+        win.pack(side='left', padx=(0, 4))
+        oper = self._menu(row, list(ai_strategy.OPERATORS),
+                          width=118)
+        oper.set(op)
+        oper.pack(side='left', padx=(0, 4))
+        comp = self._menu(
+            row, ['number'] + list(ai_strategy.INDICATORS),
+            width=128)
+        comp.set(compare)
+        comp.pack(side='left', padx=(0, 4))
+        val = self._entry(row, width=60)
+        val.insert(0, value)
+        val.pack(side='left', padx=(0, 4))
+        record = {'frame': row, 'indicator': ind, 'window': win,
+                  'op': oper, 'compare': comp, 'value': val}
+        self._button(row, '✕', lambda: self._builder_remove_row(
+            kind, record), width=36).pack(side='left')
+        rows.append(record)
+
+    def _builder_remove_row(self, kind, record):
+        rows = (self.builder_entry_rows if kind == 'entry'
+                else self.builder_exit_rows)
+        if record in rows:
+            rows.remove(record)
+        record['frame'].destroy()
+
+    def _builder_show(self, text):
+        box = self.boxes.get('builder')
+        if box is None:
+            return
+        box.configure(state='normal')
+        box.delete('1.0', 'end')
+        box.insert('1.0', text)
+        box.configure(state='disabled')
+
+    def _builder_strategy(self):
+        """(strategy, coin, interval) from the form, or raises
+        ValueError with a message to show the user."""
+        def rows(records):
+            return [{'indicator': r['indicator'].get(),
+                     'window': r['window'].get(),
+                     'op': r['op'].get(),
+                     'compare': r['compare'].get(),
+                     'value': r['value'].get()} for r in records]
+        interval = self.builder_interval.get().lower()
+        strategy = ai_strategy.build_manual_strategy(
+            self.builder_name.get(),
+            rows(self.builder_entry_rows),
+            rows(self.builder_exit_rows),
+            position_pct=self.builder_nums['position'].get(),
+            stop_loss_pct=self.builder_nums['stop'].get(),
+            take_profit_pct=self.builder_nums['take'].get(),
+            trailing_stop_pct=self.builder_nums['trail'].get(),
+            interval=interval)
+        return strategy, self.builder_coin.get(), interval
+
+    def gui_builder_preview(self):
+        try:
+            strategy, coin, interval = self._builder_strategy()
+        except ValueError as e:
+            self._builder_show(f'Not valid yet:\n\n{e}')
+            self.set_status(f'Builder: {e}', RED)
+            return
+        self._builder_show(
+            f"{strategy['name']} ({coin}, {interval})\n\n"
+            + ai_strategy.describe_strategy(strategy, interval)
+            + '\n\nLooks right? Backtest it, then Save strategy.')
+        self.set_status('Builder rule is valid.', GREEN)
+
+    def gui_builder_save(self):
+        try:
+            strategy, coin, interval = self._builder_strategy()
+        except ValueError as e:
+            self._builder_show(f'Not valid yet:\n\n{e}')
+            self.set_status(f'Builder: {e}', RED)
+            return
+        portfolio = self.load()
+        saved = self.load_saved(portfolio)
+        entry = {'strategy': strategy, 'coin': coin,
+                 'interval': interval}
+        try:
+            record = ai_strategy.save_strategy(saved, entry)
+        except ValueError as e:
+            self.set_status(f'Error: {e}', RED)
+            return
+        if not self.save_saved(saved):
+            return
+        self._refresh_saved_strategy_menu(portfolio)
+        number = len(saved)
+        self._builder_show(
+            f"Saved as strategy #{number}: {record['name']} "
+            f"({coin}, {interval})\n\n{record['description']}\n\n"
+            f'Run it from the Lab tab (Saved selector + Run '
+            f'strategy) or: python paper_trade.py strategies '
+            f'run {number}\n'
+            f'Saving again with the same name replaces it.')
+        self.set_status(
+            f"Saved '{record['name']}' as strategy #{number} "
+            f'(private, in strategies.json).', GREEN)
+        self.show_list(portfolio)
+
+    def gui_builder_backtest(self):
+        try:
+            strategy, coin, interval = self._builder_strategy()
+        except ValueError as e:
+            self._builder_show(f'Not valid yet:\n\n{e}')
+            self.set_status(f'Builder: {e}', RED)
+            return
+        portfolio = self.load()
+        coin_map = get_coins(portfolio)
+        if coin not in coin_map:
+            self.set_status(
+                f'Error: {coin} is not in your coin list.', RED)
+            return
+        record = {'name': strategy['name'], 'strategy': strategy,
+                  'coin': coin, 'interval': interval}
+        self.builder_backtest_btn.configure(
+            state='disabled', text='Working...')
+        self._builder_show(
+            f"Backtesting '{strategy['name']}' on {coin} "
+            f'({interval} candles)...')
+
+        def work():
+            try:
+                candles = fetch_candles(
+                    coin,
+                    interval=ai_strategy.INTERVALS[interval]
+                    ['kraken_minutes'],
+                    coin_map=coin_map)
+                result = ai_strategy.backtest_saved_strategy(
+                    record, candles, coin=coin, now=time.time())
+                text = ai_strategy.format_saved_backtest(result)
+            except Exception as e:
+                text = f'Backtest failed: {e}'
+            self.after(0, lambda: self._builder_backtest_done(text))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _builder_backtest_done(self, text):
+        self.builder_backtest_btn.configure(
+            state='normal', text='Backtest')
+        self._builder_show(text + '\n\nHappy with it? '
+                                  'Save strategy.')
 
     # ---------- helpers ----------
 
@@ -1056,6 +1311,8 @@ class PaperTradeCTkApp(ctk.CTk):
     def show_list(self, portfolio):
         """Render the current tab's lines (copyable textbox)."""
         view = self.view
+        if view == 'builder':
+            return  # form + own output box; nothing to re-render
         if view == 'value':
             self.draw_value_chart(portfolio)
             return
@@ -1242,6 +1499,12 @@ class PaperTradeCTkApp(ctk.CTk):
                 self.select_coin(default_coin(self.coin_map))
             self.coin_menu.configure(values=list(self.coin_map))
             self.coin_menu.set(self.coin_var.get())
+            if hasattr(self, 'builder_coin'):
+                self.builder_coin.configure(
+                    values=list(self.coin_map))
+                if self.builder_coin.get() not in self.coin_map:
+                    self.builder_coin.set(
+                        default_coin(self.coin_map))
             self.tickers = fetch_tickers(list(self.coin_map),
                                          self.coin_map)
             self.prices = {coin: t['price']
