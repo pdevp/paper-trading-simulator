@@ -125,10 +125,16 @@ def chat(backend, messages, timeout=120):
 
 # ---------- the rule language ----------
 
-INDICATORS = ('rsi', 'sma', 'ema', 'price', 'volume_ratio')
+INDICATORS = ('rsi', 'sma', 'ema', 'price', 'volume_ratio', 'obv',
+              'macd', 'macd_signal', 'bollinger', 'stochastic',
+              'atr', 'vwap', 'donchian_high', 'donchian_low',
+              'adx', 'supertrend', 'mfi')
 OPERATORS = ('<', '>', 'crosses_above', 'crosses_below')
 # Indicators that take a window; 'price' does not.
-WINDOWED = ('rsi', 'sma', 'ema', 'volume_ratio')
+WINDOWED = ('rsi', 'sma', 'ema', 'volume_ratio', 'obv', 'macd',
+            'macd_signal', 'bollinger', 'stochastic', 'atr', 'vwap',
+            'donchian_high', 'donchian_low', 'adx', 'supertrend',
+            'mfi')
 MIN_WINDOW = 2
 MAX_WINDOW = 336  # hourly cap (2 weeks); see INTERVALS for daily
 
@@ -203,6 +209,36 @@ def _clean_condition(raw, where, interval='hourly'):
         value = float(raw['value'])
         if indicator == 'rsi' and not 0 <= value <= 100:
             raise ValueError(f"{where}: RSI value must be 0-100, got {value:g}.")
+        if indicator in ('macd', 'macd_signal'):
+            raise ValueError(f"{where}: MACD has no fixed scale; "
+                             f"compare macd with macd_signal at the "
+                             f"same window instead of a number.")
+        if indicator in ('donchian_high', 'donchian_low',
+                         'supertrend'):
+            raise ValueError(f"{where}: {indicator} is a price "
+                             f"level; compare price/sma/ema/vwap/"
+                             f"donchian/supertrend with it instead "
+                             f"of a number.")
+        if indicator in ('adx', 'mfi') and not 0 <= value <= 100:
+            raise ValueError(f"{where}: {indicator} value must be "
+                             f"0-100, got {value:g}.")
+        if indicator == 'vwap':
+            raise ValueError(f"{where}: VWAP is a price level; "
+                             f"compare price/sma/ema/vwap with it "
+                             f"instead of a number.")
+        if indicator == 'bollinger' and not -2 <= value <= 3:
+            raise ValueError(f"{where}: bollinger (%B) value must "
+                             f"be -2 to 3, got {value:g}.")
+        if indicator == 'stochastic' and not 0 <= value <= 100:
+            raise ValueError(f"{where}: stochastic value must be "
+                             f"0-100, got {value:g}.")
+        if indicator == 'atr' and not 0 <= value <= 100:
+            raise ValueError(f"{where}: atr value (percent of "
+                             f"price) must be 0-100, got {value:g}.")
+        if indicator == 'obv':
+            raise ValueError(f"{where}: OBV has no fixed scale; compare "
+                             f"obv with obv at another window instead "
+                             f"of a number.")
         if indicator == 'volume_ratio' and not 0 < value <= 20:
             raise ValueError(f"{where}: volume_ratio value must be "
                              f"0-20, got {value:g}.")
@@ -212,6 +248,31 @@ def _clean_condition(raw, where, interval='hourly'):
         if compare not in INDICATORS:
             raise ValueError(f"{where}: unknown compare_indicator "
                              f"'{raw['compare_indicator']}'.")
+        if (indicator == 'obv') != (compare == 'obv'):
+            raise ValueError(f"{where}: OBV only compares with OBV "
+                             f"(its scale is cumulative volume); use "
+                             f"obv vs obv at two windows.")
+        macd_pair = {'macd', 'macd_signal'}
+        if (indicator in macd_pair) != (compare in macd_pair):
+            raise ValueError(f"{where}: MACD only compares with its "
+                             f"signal line; use macd vs macd_signal "
+                             f"at the same window.")
+        price_like = {'price', 'sma', 'ema', 'vwap', 'donchian_high',
+                      'donchian_low', 'supertrend'}
+        if (indicator in price_like and indicator != 'price'
+                and compare not in price_like) or \
+                (compare in price_like and compare != 'price'
+                 and indicator not in price_like):
+            raise ValueError(f"{where}: price levels (sma/ema/vwap/"
+                             f"donchian/supertrend) only compare "
+                             f"with price or each other.")
+        bounded = {'rsi', 'stochastic', 'bollinger', 'atr',
+                   'volume_ratio', 'adx', 'mfi'}
+        if (indicator in bounded or compare in bounded) and \
+                compare != indicator:
+            raise ValueError(f"{where}: {indicator} has its own "
+                             f"scale; compare it with a number "
+                             f"instead.")
         if op in ('<', '>') and indicator == 'rsi' and compare != 'rsi':
             raise ValueError(f"{where}: comparing RSI with {compare} mixes "
                              f"scales; compare RSI with a number instead.")
@@ -285,6 +346,30 @@ def _describe_condition(condition, interval='hourly'):
             return 'price'
         if indicator == 'rsi':
             return f'RSI({window})'
+        if indicator == 'obv':
+            return f'OBV-SMA({window})'
+        if indicator == 'macd':
+            return 'MACD'
+        if indicator == 'macd_signal':
+            return f'MACD-signal({window})'
+        if indicator == 'bollinger':
+            return f'Bollinger %B({window})'
+        if indicator == 'stochastic':
+            return f'Stochastic %K({window})'
+        if indicator == 'atr':
+            return f'ATR({window}) %'
+        if indicator == 'vwap':
+            return f'VWAP({window})'
+        if indicator == 'donchian_high':
+            return f'Donchian-high({window})'
+        if indicator == 'donchian_low':
+            return f'Donchian-low({window})'
+        if indicator == 'adx':
+            return f'ADX({window})'
+        if indicator == 'supertrend':
+            return f'Supertrend({window})'
+        if indicator == 'mfi':
+            return f'MFI({window})'
         if indicator == 'volume_ratio':
             # The average is over the condition's own window, in
             # candles — say so in the interval's unit.
@@ -337,6 +422,213 @@ def _indicator_series(candles, indicator, window):
         return ema_series(closes, window)
     if indicator == 'rsi':
         return rsi_series(closes, window)
+    if indicator == 'obv':
+        # On-Balance Volume: cumulative signed volume (+volume on an
+        # up close, -volume on a down close, 0 unchanged), smoothed
+        # with an SMA of the condition's window. Raw OBV has no fixed
+        # scale, so obv(window) is that smoothed line and strategies
+        # compare a fast window against a slow one, like an SMA cross
+        # on volume flow instead of price.
+        obv = []
+        total = 0.0
+        for i, candle in enumerate(candles):
+            if i > 0:
+                if candle['close'] > candles[i - 1]['close']:
+                    total += candle.get('volume', 0.0)
+                elif candle['close'] < candles[i - 1]['close']:
+                    total -= candle.get('volume', 0.0)
+            obv.append(total)
+        return sma_series(obv, window)
+    if indicator in ('macd', 'macd_signal'):
+        # Classic MACD: EMA(12) - EMA(26); the window is the signal
+        # line's EMA period (9 classic). macd vs macd_signal at the
+        # same window is the standard crossover.
+        fast = ema_series(closes, 12)
+        slow = ema_series(closes, 26)
+        macd = [None if f is None or s_ is None else f - s_
+                for f, s_ in zip(fast, slow)]
+        if indicator == 'macd':
+            return macd
+        values = [v for v in macd if v is not None]
+        signal = ema_series(values, window)
+        out, j = [], 0
+        for v in macd:
+            if v is None:
+                out.append(None)
+            else:
+                out.append(signal[j])
+                j += 1
+        return out
+    if indicator == 'bollinger':
+        # Bollinger %B: where the close sits inside the +-2 sigma
+        # bands around SMA(window). 0 = lower band, 0.5 = middle,
+        # 1 = upper band; outside 0-1 means beyond a band.
+        middle = sma_series(closes, window)
+        out = []
+        for i, close in enumerate(closes):
+            if middle[i] is None:
+                out.append(None)
+                continue
+            chunk = closes[i - window + 1:i + 1]
+            variance = sum((c - middle[i]) ** 2 for c in chunk) / window
+            band = 2 * math.sqrt(variance)
+            out.append(0.5 if band == 0 else
+                       (close - (middle[i] - band)) / (2 * band))
+        return out
+    if indicator == 'stochastic':
+        # Stochastic %K: close's position in the window's high-low
+        # range, 0-100. Below 20 oversold, above 80 overbought.
+        out = []
+        for i, candle in enumerate(candles):
+            if i < window - 1:
+                out.append(None)
+                continue
+            chunk = candles[i - window + 1:i + 1]
+            low = min(c['low'] for c in chunk)
+            high = max(c['high'] for c in chunk)
+            out.append(50.0 if high == low else
+                       (candle['close'] - low) / (high - low) * 100)
+        return out
+    if indicator == 'atr':
+        # Average True Range as a percent of price (scale-free, so
+        # one threshold works across coins): Wilder smoothing of
+        # true range over the window, divided by the close.
+        out = [None] * len(candles)
+        if len(candles) <= window:
+            return out
+        ranges = []
+        for i in range(1, len(candles)):
+            c, prev = candles[i], candles[i - 1]['close']
+            ranges.append(max(c['high'] - c['low'],
+                              abs(c['high'] - prev),
+                              abs(c['low'] - prev)))
+        atr = sum(ranges[:window]) / window
+        out[window] = atr / closes[window] * 100
+        for i in range(window + 1, len(candles)):
+            atr = (atr * (window - 1) + ranges[i - 1]) / window
+            out[i] = atr / closes[i] * 100 if closes[i] else None
+        return out
+    if indicator == 'vwap':
+        # Rolling VWAP over the window: typical price weighted by
+        # volume. A price level, like sma/ema.
+        out = []
+        for i in range(len(candles)):
+            if i < window - 1:
+                out.append(None)
+                continue
+            chunk = candles[i - window + 1:i + 1]
+            volume = sum(c.get('volume', 0.0) for c in chunk)
+            if volume <= 0:
+                out.append(None)
+                continue
+            out.append(sum((c['high'] + c['low'] + c['close']) / 3
+                           * c.get('volume', 0.0) for c in chunk)
+                       / volume)
+        return out
+    if indicator in ('donchian_high', 'donchian_low'):
+        # Highest high / lowest low of the PREVIOUS window candles
+        # (current candle excluded, so a close can actually break
+        # out above the channel — Turtle Trading style).
+        out = []
+        for i in range(len(candles)):
+            if i < window:
+                out.append(None)
+                continue
+            chunk = candles[i - window:i]
+            out.append(max(c['high'] for c in chunk)
+                       if indicator == 'donchian_high'
+                       else min(c['low'] for c in chunk))
+        return out
+    if indicator == 'adx':
+        # Average Directional Index (Wilder): trend strength 0-100,
+        # directionless. >25 a real trend, <20 ranging.
+        out = [None] * len(candles)
+        if len(candles) <= 2 * window:
+            return out
+        trs, plus_dm, minus_dm = [], [], []
+        for i in range(1, len(candles)):
+            c, p = candles[i], candles[i - 1]
+            trs.append(max(c['high'] - c['low'],
+                           abs(c['high'] - p['close']),
+                           abs(c['low'] - p['close'])))
+            up, down = c['high'] - p['high'], p['low'] - c['low']
+            plus_dm.append(up if up > down and up > 0 else 0.0)
+            minus_dm.append(down if down > up and down > 0 else 0.0)
+        def wilder(values):
+            total = sum(values[:window])
+            smoothed = [total]
+            for v in values[window:]:
+                total = total - total / window + v
+                smoothed.append(total)
+            return smoothed
+        tr_s, plus_s, minus_s = (wilder(trs), wilder(plus_dm),
+                                 wilder(minus_dm))
+        dx = []
+        for tr, plus, minus in zip(tr_s, plus_s, minus_s):
+            if tr <= 0:
+                dx.append(0.0)
+                continue
+            plus_di, minus_di = plus / tr * 100, minus / tr * 100
+            denom = plus_di + minus_di
+            dx.append(abs(plus_di - minus_di) / denom * 100
+                      if denom else 0.0)
+        if len(dx) < window:
+            return out
+        adx = sum(dx[:window]) / window
+        # dx[j] aligns to candle window + j; first ADX averages the
+        # first window DX values.
+        out[2 * window - 1] = adx
+        for j in range(window, len(dx)):
+            adx = (adx * (window - 1) + dx[j]) / window
+            out[window + j] = adx
+        return out
+    if indicator == 'supertrend':
+        # Supertrend: hl2 +/- 3*ATR(window) bands that ratchet;
+        # the line sits below price in an uptrend, above in a
+        # downtrend, and flips when the close crosses it.
+        atr_pct = _indicator_series(candles, 'atr', window)
+        out = [None] * len(candles)
+        upper = lower = None
+        uptrend = True
+        for i, candle in enumerate(candles):
+            if atr_pct[i] is None or not candle['close']:
+                continue
+            atr = atr_pct[i] / 100 * candle['close']
+            hl2 = (candle['high'] + candle['low']) / 2
+            basic_upper, basic_lower = hl2 + 3 * atr, hl2 - 3 * atr
+            if upper is None:
+                upper, lower = basic_upper, basic_lower
+            else:
+                prev_close = candles[i - 1]['close']
+                upper = (basic_upper if basic_upper < upper
+                         or prev_close > upper else upper)
+                lower = (basic_lower if basic_lower > lower
+                         or prev_close < lower else lower)
+                if uptrend and candle['close'] < lower:
+                    uptrend = False
+                elif not uptrend and candle['close'] > upper:
+                    uptrend = True
+            out[i] = lower if uptrend else upper
+        return out
+    if indicator == 'mfi':
+        # Money Flow Index: volume-weighted RSI, 0-100. Typical
+        # price x volume, signed by typical-price direction.
+        out = [None] * len(candles)
+        typical = [(c['high'] + c['low'] + c['close']) / 3
+                   for c in candles]
+        for i in range(window, len(candles)):
+            positive = negative = 0.0
+            for j in range(i - window + 1, i + 1):
+                flow = typical[j] * candles[j].get('volume', 0.0)
+                if typical[j] > typical[j - 1]:
+                    positive += flow
+                elif typical[j] < typical[j - 1]:
+                    negative += flow
+            if negative == 0:
+                out[i] = 100.0 if positive else 50.0
+            else:
+                out[i] = 100 - 100 / (1 + positive / negative)
+        return out
     if indicator == 'volume_ratio':
         volumes = [c.get('volume', 0.0) for c in candles]
         average = sma_series(volumes, window)
@@ -776,7 +1068,7 @@ A condition is one of:
   {price_example}
   {cross_example}
   {volume_example}
-Indicators: rsi, sma, ema, price, volume_ratio (volume / its window average).
+Indicators: rsi (0-100 vs a number), sma, ema, price, volume_ratio (volume / its window average, vs a number), obv (On-Balance Volume smoothed by an SMA of its window; obv vs obv at two windows only), macd + macd_signal (classic EMA12-EMA26; window is the signal period, 9 classic; macd vs macd_signal at the same window only), bollinger (%B position in +-2 sigma bands, 0=lower 1=upper, vs a number), stochastic (%K 0-100 vs a number), atr (average true range as % of price, vs a number — a volatility filter), vwap (rolling volume-weighted price level), donchian_high/donchian_low (highest high/lowest low of previous window candles — breakouts; price levels), supertrend (ATR trailing line, price level), adx (trend strength 0-100 vs a number; >25 trending — a filter), mfi (volume-weighted RSI 0-100 vs a number). Price levels only compare with price or each other.
 Operators: "<", ">", "crosses_above", "crosses_below".
 Note: crosses_above/crosses_below fire ONLY on the single candle where the cross happens and suit slow trend entries (one entry per signal). ">" / "<" state entries (e.g. sma 50 ">" sma 200, "already above") can enter any time the state holds, but they re-buy immediately after a stop-loss/trailing-stop exit while it still holds, causing churn (many trades and fees) — prefer crosses for slow trend; if you use a state entry, avoid tight stops or accept many trades. Never AND two crosses_* entry conditions together: both crosses must happen on the exact same candle, so it almost never fires and the strategy never trades — use ONE cross as the trigger plus state (">"/"<") filters instead.
 Windows are in {spec['unit']}, {MIN_WINDOW}-{spec['max_window']}. At most 4 entry and 4 exit conditions.

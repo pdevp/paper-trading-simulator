@@ -891,7 +891,7 @@ class TestStrategyValidation(unittest.TestCase):
         bad = [
             'not a dict',
             {'entry': []},
-            {'entry': [{'indicator': 'macd', 'op': '<', 'value': 1}],
+            {'entry': [{'indicator': 'ichimoku', 'op': '<', 'value': 1}],
              'exit': [{'indicator': 'rsi', 'window': 14, 'op': '>',
                        'value': 70}]},
             {'entry': [{'indicator': 'rsi', 'window': 9999, 'op': '<',
@@ -914,6 +914,238 @@ class TestStrategyValidation(unittest.TestCase):
         for obj in bad:
             with self.assertRaises(ValueError, msg=repr(obj)):
                 ai.validate_strategy(obj)
+
+
+
+class TestObvIndicator(unittest.TestCase):
+    OBV_STRATEGY = {
+        'name': 'OBV Flow',
+        'entry': [{'indicator': 'obv', 'window': 10,
+                   'op': 'crosses_above', 'compare_indicator': 'obv',
+                   'compare_window': 50}],
+        'exit': [{'indicator': 'obv', 'window': 10,
+                  'op': 'crosses_below', 'compare_indicator': 'obv',
+                  'compare_window': 50}],
+        'stop_loss_pct': 8, 'trailing_stop_pct': 4,
+        'position_pct': 85}
+
+    def test_obv_cross_validates_and_describes(self):
+        cleaned = ai.validate_strategy(self.OBV_STRATEGY, 'daily')
+        text = ai.describe_strategy(cleaned, 'daily')
+        self.assertIn('OBV-SMA(10) crosses above OBV-SMA(50)', text)
+        self.assertIn('trailing stop 4%', text)
+
+    def test_obv_rejects_number_and_mixed_scale(self):
+        for entry in (
+                {'indicator': 'obv', 'window': 10, 'op': '>',
+                 'value': 1000},
+                {'indicator': 'obv', 'window': 10, 'op': '>',
+                 'compare_indicator': 'sma', 'compare_window': 50},
+                {'indicator': 'sma', 'window': 10, 'op': '>',
+                 'compare_indicator': 'obv', 'compare_window': 50}):
+            with self.assertRaises(ValueError, msg=repr(entry)):
+                ai.validate_strategy(
+                    {'entry': [entry], 'stop_loss_pct': 5}, 'daily')
+
+    def test_obv_series_is_smoothed_signed_volume(self):
+        candles = make_candles([100.0, 101.0, 100.0, 100.0])
+        for candle, volume in zip(candles, (10.0, 5.0, 7.0, 100.0)):
+            candle['volume'] = volume
+        # OBV: 0, +5, -2, -2 (unchanged close adds nothing);
+        # SMA(2) of that: None, 2.5, 1.5, -2.
+        self.assertEqual(ai._indicator_series(candles, 'obv', 2),
+                         [None, 2.5, 1.5, -2.0])
+
+    def test_obv_cross_trades_in_backtest(self):
+        closes = [100.0 - i for i in range(10)] + \
+            [92.0 + 2 * i for i in range(10)]
+        candles = make_candles(closes)
+        for i, candle in enumerate(candles):
+            candle['volume'] = 1.0 if i < 10 else 100.0
+        strategy = dict(self.OBV_STRATEGY)
+        strategy['entry'] = [{'indicator': 'obv', 'window': 2,
+                              'op': 'crosses_above',
+                              'compare_indicator': 'obv',
+                              'compare_window': 5}]
+        strategy['exit'] = []
+        result = ai.backtest_strategy(candles, strategy,
+                                      interval='daily')
+        self.assertTrue(result['trades'])
+        self.assertEqual(result['trades'][0]['action'], 'buy')
+
+
+
+class TestMoreIndicators(unittest.TestCase):
+    def test_macd_cross_validates_and_rejects_number(self):
+        strategy = {
+            'name': 'MACD cross',
+            'entry': [{'indicator': 'macd', 'window': 9,
+                       'op': 'crosses_above',
+                       'compare_indicator': 'macd_signal',
+                       'compare_window': 9}],
+            'exit': [{'indicator': 'macd', 'window': 9,
+                      'op': 'crosses_below',
+                      'compare_indicator': 'macd_signal',
+                      'compare_window': 9}],
+            'position_pct': 85}
+        text = ai.describe_strategy(
+            ai.validate_strategy(strategy, 'daily'), 'daily')
+        self.assertIn('MACD crosses above MACD-signal(9)', text)
+        with self.assertRaises(ValueError):
+            ai.validate_strategy(
+                {'entry': [{'indicator': 'macd', 'window': 9,
+                            'op': '>', 'value': 0}],
+                 'stop_loss_pct': 5}, 'daily')
+        with self.assertRaises(ValueError):
+            ai.validate_strategy(
+                {'entry': [{'indicator': 'macd', 'window': 9,
+                            'op': '>', 'compare_indicator': 'sma',
+                            'compare_window': 20}],
+                 'stop_loss_pct': 5}, 'daily')
+
+    def test_macd_series_warmup_and_sign(self):
+        closes = [100.0] * 30 + [100.0 + 2 * i for i in range(1, 21)]
+        macd = ai._indicator_series(make_candles(closes), 'macd', 9)
+        signal = ai._indicator_series(
+            make_candles(closes), 'macd_signal', 9)
+        self.assertIsNone(macd[24])       # EMA(26) not ready
+        self.assertIsNotNone(macd[25])
+        self.assertGreater(macd[-1], 0)   # rising: fast EMA above
+        self.assertIsNotNone(signal[-1])
+
+    def test_bollinger_percent_b(self):
+        closes = [100.0] * 19 + [110.0]
+        series = ai._indicator_series(
+            make_candles(closes), 'bollinger', 20)
+        self.assertIsNone(series[18])
+        self.assertGreater(series[19], 1)  # above the upper band
+        flat = ai._indicator_series(
+            make_candles([100.0] * 20), 'bollinger', 20)
+        self.assertEqual(flat[19], 0.5)    # no variance: middle
+
+    def test_stochastic_percent_k(self):
+        candles = make_candles([100.0] * 14)
+        for candle in candles:
+            candle['high'], candle['low'] = 110.0, 90.0
+        candles[-1]['close'] = 108.0
+        series = ai._indicator_series(candles, 'stochastic', 14)
+        self.assertAlmostEqual(series[-1], 90.0)
+        with self.assertRaises(ValueError):
+            ai.validate_strategy(
+                {'entry': [{'indicator': 'stochastic', 'window': 14,
+                            'op': '<', 'value': 120}],
+                 'stop_loss_pct': 5}, 'daily')
+
+    def test_atr_is_percent_of_price(self):
+        candles = make_candles([100.0] * 20)
+        for candle in candles:
+            candle['high'], candle['low'] = 102.0, 98.0
+        series = ai._indicator_series(candles, 'atr', 14)
+        self.assertIsNone(series[13])
+        self.assertAlmostEqual(series[14], 4.0)  # range 4 on price 100
+
+    def test_vwap_is_volume_weighted_price_level(self):
+        candles = make_candles([100.0, 200.0])
+        candles[0].update(high=100.0, low=100.0, volume=1.0)
+        candles[1].update(high=200.0, low=200.0, volume=3.0)
+        series = ai._indicator_series(candles, 'vwap', 2)
+        self.assertAlmostEqual(series[1], 175.0)
+        strategy = {
+            'name': 'VWAP cross',
+            'entry': [{'indicator': 'price', 'op': 'crosses_above',
+                       'compare_indicator': 'vwap',
+                       'compare_window': 20}],
+            'exit': [{'indicator': 'price', 'op': 'crosses_below',
+                      'compare_indicator': 'vwap',
+                      'compare_window': 20}],
+            'stop_loss_pct': 8}
+        text = ai.describe_strategy(
+            ai.validate_strategy(strategy, 'daily'), 'daily')
+        self.assertIn('price crosses above VWAP(20)', text)
+        with self.assertRaises(ValueError):
+            ai.validate_strategy(
+                {'entry': [{'indicator': 'vwap', 'window': 20,
+                            'op': '>', 'value': 100}],
+                 'stop_loss_pct': 5}, 'daily')
+
+
+
+class TestTopFourIndicators(unittest.TestCase):
+    def test_donchian_uses_previous_window(self):
+        candles = make_candles([100.0] * 5 + [130.0])
+        for i, candle in enumerate(candles):
+            candle['high'] = 100.0 + i
+            candle['low'] = 90.0 - i
+        high = ai._indicator_series(candles, 'donchian_high', 5)
+        low = ai._indicator_series(candles, 'donchian_low', 5)
+        self.assertIsNone(high[4])
+        self.assertEqual(high[5], 104.0)  # excludes current candle
+        self.assertEqual(low[5], 86.0)
+        strategy = {
+            'name': 'Turtle',
+            'entry': [{'indicator': 'price', 'op': 'crosses_above',
+                       'compare_indicator': 'donchian_high',
+                       'compare_window': 20}],
+            'exit': [{'indicator': 'price', 'op': 'crosses_below',
+                      'compare_indicator': 'donchian_low',
+                      'compare_window': 10}],
+            'position_pct': 85}
+        text = ai.describe_strategy(
+            ai.validate_strategy(strategy, 'daily'), 'daily')
+        self.assertIn('price crosses above Donchian-high(20)', text)
+
+    def test_adx_strong_trend_high_flat_low(self):
+        rising = make_candles([100.0 + i for i in range(60)])
+        adx = ai._indicator_series(rising, 'adx', 14)
+        self.assertIsNone(adx[26])
+        self.assertGreater(adx[-1], 50)
+        flat = ai._indicator_series(
+            make_candles([100.0] * 60), 'adx', 14)
+        self.assertLess(flat[-1], 25)
+        with self.assertRaises(ValueError):
+            ai.validate_strategy(
+                {'entry': [{'indicator': 'adx', 'window': 14,
+                            'op': '>', 'value': 120}],
+                 'stop_loss_pct': 5}, 'daily')
+
+    def test_supertrend_line_flips_sides(self):
+        closes = [100.0 + i for i in range(30)] + \
+            [129.0 - 3 * i for i in range(1, 21)]
+        candles = make_candles(closes)
+        line = ai._indicator_series(candles, 'supertrend', 10)
+        self.assertLess(line[29], closes[29])   # below in uptrend
+        self.assertGreater(line[-1], closes[-1])  # above after fall
+
+    def test_mfi_bounds_and_direction(self):
+        rising = make_candles([100.0 + i for i in range(20)])
+        self.assertEqual(
+            ai._indicator_series(rising, 'mfi', 14)[-1], 100.0)
+        falling = make_candles([120.0 - i for i in range(20)])
+        self.assertEqual(
+            ai._indicator_series(falling, 'mfi', 14)[-1], 0.0)
+        strategy = {
+            'name': 'MFI dip',
+            'entry': [{'indicator': 'mfi', 'window': 14, 'op': '<',
+                       'value': 20}],
+            'exit': [{'indicator': 'mfi', 'window': 14, 'op': '>',
+                      'value': 80}],
+            'stop_loss_pct': 8}
+        text = ai.describe_strategy(
+            ai.validate_strategy(strategy, 'daily'), 'daily')
+        self.assertIn('MFI(14) below 20', text)
+
+    def test_price_levels_reject_numbers_and_oscillators(self):
+        for entry in (
+                {'indicator': 'supertrend', 'window': 10, 'op': '>',
+                 'value': 100},
+                {'indicator': 'donchian_high', 'window': 20,
+                 'op': '>', 'compare_indicator': 'rsi',
+                 'compare_window': 14},
+                {'indicator': 'sma', 'window': 20, 'op': '>',
+                 'compare_indicator': 'mfi', 'compare_window': 14}):
+            with self.assertRaises(ValueError, msg=repr(entry)):
+                ai.validate_strategy(
+                    {'entry': [entry], 'stop_loss_pct': 5}, 'daily')
 
 
 class TestBacktestStrategy(unittest.TestCase):
@@ -1523,7 +1755,7 @@ class TestLabDailyMode(StrategiesFileMixin, unittest.TestCase):
             good,
             dict(good, name='Clone'),  # duplicate
             {'name': 'Bad indicator', 'entry': [
-                {'indicator': 'macd', 'op': '<', 'value': 1}],
+                {'indicator': 'ichimoku', 'op': '<', 'value': 1}],
              'stop_loss_pct': 5},
             self._strategy('Too wide', window=250),  # daily cap
         ]

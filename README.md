@@ -218,7 +218,18 @@ A strategy is entry conditions (ALL must be true to buy), exit
 conditions (ANY true sells), optional stop-loss / take-profit /
 trailing-stop percents, and a position size (10–100% of cash).
 Conditions use indicators — `rsi`, `sma`, `ema`, `price`,
-`volume_ratio` (volume vs its own average) — with `<`, `>`,
+`volume_ratio` (volume vs its own average), `obv` (On-Balance
+Volume — cumulative signed volume, smoothed by an SMA of its
+window; compare `obv` vs `obv` at two windows, e.g. OBV-SMA(10)
+crossing OBV-SMA(50), never against a number), `macd` +
+`macd_signal` (classic EMA12−EMA26, window = signal period),
+`bollinger` (%B in the ±2σ bands: 0 lower, 1 upper),
+`stochastic` (%K, 0–100), `atr` (average true range as % of
+price — a volatility filter), `vwap` (rolling volume-weighted
+price level), `donchian_high`/`donchian_low` (previous-window
+highest high/lowest low — Turtle breakouts), `adx` (trend
+strength 0–100, a filter), `supertrend` (ATR trailing line),
+`mfi` (volume-weighted RSI 0–100) — with `<`, `>`,
 `crosses_above`, `crosses_below`, against a number or another
 indicator, windows counted in candles. In hourly mode (the
 default) windows are hours (2–336) over ~30 days of candles; in

@@ -68,5 +68,40 @@
     "out_of_sample_pct": 1.23,
     "overfit": false,
     "multi_coin": null
+  },
+  {
+    "name": "OBV Flow",
+    "strategy": {
+      "name": "OBV Flow",
+      "entry": [
+        {
+          "indicator": "obv",
+          "op": "crosses_above",
+          "window": 10,
+          "compare_indicator": "obv",
+          "compare_window": 50
+        }
+      ],
+      "exit": [
+        {
+          "indicator": "obv",
+          "op": "crosses_below",
+          "window": 10,
+          "compare_indicator": "obv",
+          "compare_window": 50
+        }
+      ],
+      "stop_loss_pct": 8.0,
+      "take_profit_pct": null,
+      "trailing_stop_pct": 4.0,
+      "position_pct": 85.0
+    },
+    "interval": "daily",
+    "description": "Buy with 85% of cash when OBV-SMA(10) crosses above OBV-SMA(50); sell when OBV-SMA(10) crosses below OBV-SMA(50) OR stop-loss 8% OR trailing stop 4%.",
+    "coin": "BTC",
+    "in_sample_pct": 0.94,
+    "out_of_sample_pct": 1.64,
+    "overfit": false,
+    "multi_coin": null
   }
 ]
