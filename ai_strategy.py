@@ -18,6 +18,7 @@ import datetime
 import json
 import math
 import os
+import random
 import re
 import statistics
 
@@ -1778,6 +1779,8 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
         oos = backtest_strategy(held_out, entry['strategy'],
                                 warmup_candles=dev, interval=interval)
         entry['out_of_sample'] = oos
+        entry['luck'] = luck_check(
+            oos, held_out, entry['strategy'].get('position_pct'))
         entry['overfit_reason'] = overfit_reason(entry['in_sample'],
                                                  oos)
         entry['overfit'] = entry['overfit_reason'] is not None
@@ -1797,6 +1800,58 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
         'invalid': [e for e in history if e.get('error')],
         'split': split,
     }
+
+
+def luck_check(result, candles, position_pct, sims=1000, seed=42):
+    """Random-entry luck baseline for a backtest result.
+
+    Simulates `sims` twins with the same round trips, holding
+    durations, position size, and 0.26% fees, but random entry
+    candles in the same window. Returns {'percentile': share of
+    twins the real return beat, 'median_pct': luck median,
+    'round_trips': n} or None when there are no closed round
+    trips to compare. Seeded, so the number is stable."""
+    pairs, buy = [], None
+    for trade in result.get('trades') or []:
+        if trade['action'] == 'buy':
+            buy = trade['index']
+        elif buy is not None:
+            pairs.append(trade['index'] - buy)
+            buy = None
+    closes = [c['close'] for c in candles]
+    if not pairs or len(closes) < 3:
+        return None
+    rng = random.Random(seed)
+    frac = max(0.0, min(1.0, (position_pct or 100) / 100))
+    sim_returns = []
+    for _ in range(sims):
+        cash = 1.0
+        for duration in pairs:
+            duration = max(0, min(duration, len(closes) - 1))
+            start = rng.randrange(0, len(closes) - duration)
+            spend = cash * frac
+            cash -= spend
+            cash += (spend * (1 - 0.0026)
+                     * (closes[start + duration] / closes[start])
+                     * (1 - 0.0026))
+        sim_returns.append((cash - 1) * 100)
+    real = result['return_pct']
+    return {
+        'percentile': (sum(1 for r in sim_returns if r < real)
+                       / len(sim_returns) * 100),
+        'median_pct': statistics.median(sim_returns),
+        'round_trips': len(pairs),
+        'sims': sims,
+    }
+
+
+def format_luck_check(luck):
+    if not luck:
+        return []
+    return [f"    Luck check: beats {luck['percentile']:.0f}% of "
+            f"{luck['sims']:,} random-entry twins (same "
+            f"{luck['round_trips']} round trip(s), durations, "
+            f"fees; luck median {luck['median_pct']:+.2f}%)"]
 
 
 def format_lab_result(result):
@@ -1844,6 +1899,7 @@ def format_lab_result(result):
                          f"{reason}")
         lines.append(line)
         lines.append(f"    {entry['description']}")
+        lines.extend(format_luck_check(entry.get('luck')))
         lines.extend(format_multi_coin(entry.get('multi_coin')))
     if result['invalid']:
         lines.append(f"({len(result['invalid'])} invalid proposal(s) "
@@ -2109,6 +2165,8 @@ def backtest_saved_strategy(record, candles, coin=None,
     result = backtest_strategy(used, strategy,
                                starting_cash=starting_cash,
                                interval=interval)
+    result['luck'] = luck_check(result, used,
+                                strategy.get('position_pct'))
     result.update({
         'name': strategy['name'],
         'coin': (str(coin).upper() if coin
@@ -2178,6 +2236,8 @@ def format_saved_backtest(result):
     else:
         lines.append('  No trades — the entry rule never fired '
                      'in this window, so the cash sat still.')
+    for line in format_luck_check(result.get('luck')):
+        lines.append('  ' + line.strip())
     lines.append(
         '  Note: this replay includes the period the Lab '
         'developed the strategy on; it is not fresh '

@@ -3019,3 +3019,25 @@ class TestLongIntervals(unittest.TestCase):
         bad = dict(ok, entry=[dict(ok['entry'][0], window=101)])
         with self.assertRaisesRegex(ValueError, 'weeks'):
             ai.validate_strategy(bad, 'weekly')
+
+
+class TestLuckCheck(unittest.TestCase):
+    def _candles(self):
+        return [{'time': i * 86400, 'open': 100, 'high': 100,
+                 'low': 100, 'close': 100 + (i % 7), 'volume': 1}
+                for i in range(200)]
+
+    def test_luck_check_percentile_and_stable(self):
+        result = {'return_pct': 5.0, 'trades': [
+            {'index': 10, 'action': 'buy'},
+            {'index': 15, 'action': 'sell'}]}
+        a = ai.luck_check(result, self._candles(), 85)
+        b = ai.luck_check(result, self._candles(), 85)
+        self.assertEqual(a, b)
+        self.assertEqual(a['round_trips'], 1)
+        self.assertTrue(0 <= a['percentile'] <= 100)
+        self.assertIn('Luck check', ai.format_luck_check(a)[0])
+
+    def test_luck_check_none_without_round_trip(self):
+        self.assertIsNone(ai.luck_check(
+            {'return_pct': 0, 'trades': []}, self._candles(), 85))
