@@ -14,6 +14,7 @@ API keys come only from environment variables, never from code.
 """
 
 import ast
+import inspect
 import datetime
 import json
 import math
@@ -2243,6 +2244,120 @@ def format_saved_backtest(result):
         'developed the strategy on; it is not fresh '
         'out-of-sample evidence.')
     return lines
+
+
+def strategy_to_python(record, coin_map=None):
+    """Standalone Python script for a saved strategy.
+
+    Needs only `requests`: embeds the strategy dict plus this
+    app's indicator/backtest engine copied verbatim via inspect
+    (so numbers match the app), fetches Kraken candles, prints
+    the backtest and current signal. It never trades."""
+    import paper_trade
+    strategy, interval = _record_strategy(record)
+    coin = (record.get('coin') or 'BTC').upper()
+    pair, key = (coin_map or DEFAULT_COINS).get(
+        coin, (coin + 'USD', coin + 'USD'))
+    minutes = INTERVALS[interval]['kraken_minutes']
+    engine = "\n\n\n".join(
+        inspect.getsource(fn) for fn in (
+            paper_trade.sma_series, paper_trade.ema_series,
+            paper_trade.rsi_series, _indicator_series,
+            _condition_series, backtest_strategy))
+    lines = [
+        '"""' + strategy['name'] + ' - exported from the '
+        'paper-trading simulator.',
+        '',
+        describe_strategy(strategy, interval),
+        f"Coin {coin}, {interval} candles. Standalone: needs "
+        "only requests.",
+        'Fetches Kraken candles, backtests the rule, prints the '
+        'current signal. It never trades.',
+        '"""',
+        '',
+        'import math',
+        'import statistics',
+        'import time',
+        '',
+        'import requests',
+        '',
+        'STRATEGY = ' + repr(strategy),
+        f'COIN = {coin!r}',
+        f'PAIR = {pair!r}',
+        f'KEY = {key!r}',
+        f'INTERVAL = {interval!r}',
+        f'MINUTES = {minutes}',
+        f'FEE_RATE = {FEE_RATE}',
+        f'STARTING_CASH = {STARTING_CASH}',
+        'PERIODS_PER_YEAR = '
+        + str(INTERVALS[interval]['periods_per_year']),
+        '',
+        '# Engine copied verbatim from the app so results match.',
+        'def normalize_interval(interval):',
+        '    return interval',
+        '',
+        'def validate_strategy(strategy, interval="hourly"):',
+        '    return strategy',
+        '',
+        'class _Intervals(dict):',
+        '    def __getitem__(self, name):',
+        '        return {"periods_per_year": PERIODS_PER_YEAR}',
+        'INTERVALS = _Intervals()',
+        '',
+        '',
+    ]
+    main = [
+        '',
+        '',
+        'def fetch_candles():',
+        '    response = requests.get(',
+        '        "https://api.kraken.com/0/public/OHLC"',
+        '        f"?pair={PAIR}&interval={MINUTES}", timeout=30)',
+        '    rows = response.json()["result"][KEY]',
+        '    candles = [{"time": int(c[0]), "open": float(c[1]),',
+        '                "high": float(c[2]), "low": float(c[3]),',
+        '                "close": float(c[4]),',
+        '                "volume": float(c[6]) if len(c) > 6 '
+        'else 0.0}',
+        '               for c in rows]',
+        '    now = time.time()',
+        '    return [c for c in candles',
+        '            if c["time"] + MINUTES * 60 <= now]',
+        '',
+        '',
+        'def main():',
+        '    candles = fetch_candles()',
+        '    result = backtest_strategy(candles, STRATEGY,',
+        '                               interval=INTERVAL)',
+        '    print(f"{STRATEGY["name"]} on {COIN} '
+        '({INTERVAL} candles, "',
+        '          f"{len(candles)} closed candles)")',
+        '    print(f"Backtest: ${result["starting_cash"]:,.2f} '
+        '-> "',
+        '          f"${result["final_value"]:,.2f} "',
+        '          f"({result["return_pct"]:+.2f}%) vs '
+        'buy-and-hold "',
+        '          f"{result["buy_hold_pct"]:+.2f}%")',
+        '    print(f"Max drawdown '
+        '{result["max_drawdown_pct"]:.1f}% - "',
+        '          f"Sharpe {result["sharpe"]:.2f} - "',
+        '          f"{result["trade_count"]} trades")',
+        '    cache = {}',
+        '    entry = all(_condition_series(candles, c, cache)[-1]',
+        '                for c in STRATEGY["entry"])',
+        '    exit_ = any(_condition_series(candles, c, cache)[-1]',
+        '                for c in STRATEGY["exit"])',
+        '    print(f"Last closed candle close: '
+        '{candles[-1]["close"]:g}")',
+        '    print(f"Entry rule met: {entry} - '
+        'Exit rule met: {exit_}")',
+        '',
+        '',
+        'if __name__ == "__main__":',
+        '    main()',
+        '',
+    ]
+    return "\n".join(lines) + engine + "\n".join(main)
 
 
 def activate_strategy(portfolio, record, coin, price):

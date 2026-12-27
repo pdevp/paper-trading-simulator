@@ -2421,6 +2421,38 @@ def strategies_status_command(portfolio):
         print(f"  {status['summary']}")
 
 
+def strategies_export_python_command(portfolio, args):
+    """`strategies export-python <number> [file.py]` - write a
+    standalone Python script for a saved strategy. It contains
+    the strategy definition, so keep it private."""
+    import ai_strategy
+    if len(args) < 2 or not args[1].isdigit():
+        print("Usage: python paper_trade.py strategies "
+              "export-python <number> [file.py]")
+        return
+    try:
+        saved = load_strategies(portfolio)
+        index = int(args[1]) - 1
+        if not 0 <= index < len(saved):
+            raise ValueError(f"No saved strategy #{args[1]}.")
+        record = saved[index]
+        code = ai_strategy.strategy_to_python(
+            record, coin_map=get_coins(portfolio))
+    except ValueError as e:
+        print(f"Error: {e}")
+        return
+    filename = args[2] if len(args) > 2 else (
+        re.sub(r'[^a-z0-9]+', '_', record['name'].lower())
+        .strip('_') + '.py')
+    with open(filename, 'w', encoding='utf-8') as f:
+        f.write(code)
+    print(f"Wrote {filename} - standalone (needs only requests). "
+          f"Run: python {filename}")
+    print("It contains your strategy definition; keep it private "
+          "like strategies.json, do not commit it.")
+
+
+
 def strategies_command(portfolio, args):
     """List/delete saved strategies; run/status for live runs."""
     import ai_strategy
@@ -2441,6 +2473,9 @@ def strategies_command(portfolio, args):
         return
     if args and args[0].lower() == 'backtest':
         strategies_backtest_command(portfolio, args)
+        return
+    if args and args[0].lower() in ('export-python', 'export'):
+        strategies_export_python_command(portfolio, args)
         return
     if args and args[0].lower() == 'status' and len(args) == 1:
         strategies_status_command(portfolio)

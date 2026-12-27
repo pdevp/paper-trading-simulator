@@ -3041,3 +3041,27 @@ class TestLuckCheck(unittest.TestCase):
     def test_luck_check_none_without_round_trip(self):
         self.assertIsNone(ai.luck_check(
             {'return_pct': 0, 'trades': []}, self._candles(), 85))
+
+
+class TestExportPython(unittest.TestCase):
+    def test_generated_script_compiles_and_embeds_rule(self):
+        record = {'name': 'VWAP Breakout', 'coin': 'BTC',
+                  'interval': 'weekly',
+                  'strategy': {
+                      'name': 'VWAP Breakout',
+                      'entry': [{'indicator': 'price',
+                                 'op': 'crosses_above',
+                                 'compare_indicator': 'vwap',
+                                 'compare_window': 20}],
+                      'exit': [{'indicator': 'price',
+                                'op': 'crosses_below',
+                                'compare_indicator': 'vwap',
+                                'compare_window': 20}],
+                      'stop_loss_pct': None,
+                      'trailing_stop_pct': None,
+                      'position_pct': 100}}
+        code = ai.strategy_to_python(record)
+        compile(code, 'vwap_breakout.py', 'exec')
+        self.assertIn("'compare_window': 20", code)
+        self.assertIn("MINUTES = 10080", code)
+        self.assertNotIn('import ai_strategy', code)
