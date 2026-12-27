@@ -221,6 +221,40 @@ class PaperTradeCTkApp(ctk.CTk):
                             border_color=CARD_BORDER,
                             placeholder_text=placeholder)
 
+
+    def _tooltip(self, widget, text):
+        """Hover hint: small popup after a short delay."""
+        state = {'after': None, 'tip': None}
+
+        def show():
+            if state['tip'] is not None:
+                return
+            tip = tk.Toplevel(widget)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry(
+                f"+{widget.winfo_rootx() + 8}"
+                f"+{widget.winfo_rooty() + widget.winfo_height() + 6}")
+            tk.Label(tip, text=text, justify='left', wraplength=280,
+                     bg='#262b36', fg=FG, relief='solid',
+                     borderwidth=1, font=('Segoe UI', 9),
+                     padx=8, pady=5).pack()
+            state['tip'] = tip
+
+        def enter(_event):
+            state['after'] = widget.after(450, show)
+
+        def leave(_event):
+            if state['after'] is not None:
+                widget.after_cancel(state['after'])
+                state['after'] = None
+            if state['tip'] is not None:
+                state['tip'].destroy()
+                state['tip'] = None
+
+        widget.bind('<Enter>', enter, add='+')
+        widget.bind('<Leave>', leave, add='+')
+        widget.bind('<ButtonPress>', leave, add='+')
+
     def _menu(self, parent, values, command=None, width=110):
         return ctk.CTkOptionMenu(
             parent, values=list(values), command=command, width=width,
@@ -704,10 +738,22 @@ class PaperTradeCTkApp(ctk.CTk):
         form.grid(row=0, column=0, sticky='ew', padx=GAP,
                   pady=(GAP_SM, 2))
         form.grid_columnconfigure(0, weight=1)
-        self._label(form, 'AI Strategy Lab — goal for the '
-                          'selected coin:', bold=True).grid(
-                              row=0, column=0, columnspan=8, sticky='w')
+        goal_label = self._label(
+            form, '🎯  AI Strategy Lab — your goal for the '
+                  'selected coin', size=15, bold=True, color=ACCENT)
+        goal_label.grid(row=0, column=0, columnspan=8, sticky='w')
         self.lab_goal_entry = self._entry(form, width=400)
+        self.lab_goal_entry.configure(
+            height=46, font=ctk.CTkFont(size=15, weight='bold'),
+            fg_color='#232838', border_color=ACCENT,
+            border_width=2, corner_radius=10,
+            placeholder_text='Describe what the AI should aim for…')
+        self._tooltip(
+            self.lab_goal_entry,
+            'The goal the AI optimizes for. Be specific: trade '
+            'frequency, drawdown tolerance, stop style. Example: '
+            '"Weekly candles: no tight stops, exit on cross only; '
+            'capture most upside, avoid deep bears."')
         self.lab_goal_entry.insert(
             0, 'Beat buy-and-hold with lower drawdown, '
                'at most a few trades a week')
@@ -763,18 +809,24 @@ class PaperTradeCTkApp(ctk.CTk):
         self.lab_save_btn.pack(side='left', padx=(0, GAP_SM))
         self.lab_rank_var.trace_add(
             'write', lambda *_a: self._lab_rank_changed())
-        self._button(btn_row, 'Copy',
-                     self.gui_copy_lab_results,
-                     width=64).pack(side='left')
+        self.lab_copy_btn = self._button(
+            btn_row, 'Copy', self.gui_copy_lab_results, width=64)
+        self.lab_copy_btn.pack(side='left')
+        self._tooltip(self.lab_copy_btn,
+                      'Copy the full Lab results text to the '
+                      'clipboard.')
         # Multi-coin generalization check, on by default.
         self.lab_multi_var = tk.BooleanVar(value=True)
-        ctk.CTkCheckBox(
+        self.lab_multi_check = ctk.CTkCheckBox(
             btn_row, text='Multi-coin',
             variable=self.lab_multi_var, fg_color=ACCENT,
             hover_color=ACCENT_HOVER, checkbox_width=20,
-            checkbox_height=20,
-            font=ctk.CTkFont(size=12)).pack(side='left',
-                                            padx=(GAP, 0))
+            checkbox_height=20, font=ctk.CTkFont(size=12))
+        self.lab_multi_check.pack(side='left', padx=(GAP, 0))
+        self._tooltip(self.lab_multi_check,
+                      'Also backtest the top strategies on 5 '
+                      'other coins\' held-out data — a '
+                      'generalization check (report only).')
         # Run a saved strategy live (approval-gated, like the CLI
         # `strategies run`): pick it, click Run strategy, approve
         # any proposed paper trade in the dialog. It runs on the
@@ -799,6 +851,43 @@ class PaperTradeCTkApp(ctk.CTk):
             run_row, 'Backtest', self.gui_backtest_saved_strategy,
             width=84)
         self.strategy_backtest_btn.pack(side='left')
+
+        # Hover hints on every Lab control.
+        self._tooltip(self.lab_backend_menu,
+                      'Which AI proposes strategies. Ollama runs '
+                      'locally (free, slower); Cloudflare is fast '
+                      'but uses your daily neuron allowance.')
+        self._tooltip(self.lab_rounds_menu,
+                      'Proposal rounds. Each round asks for 6 '
+                      'strategies and feeds results back; more '
+                      'rounds = better search, more AI calls.')
+        self._tooltip(self.lab_interval_menu,
+                      'Candle size. Kraken caps at ~720 candles: '
+                      '1m ~12h, 15m ~7.5d, Hourly ~30d, Daily ~2y, '
+                      'Weekly ~13y. Match stop width to candle '
+                      'size — tight stops on weekly candles get '
+                      'shaken out.')
+        self._tooltip(self.lab_run_btn,
+                      'Run the Lab: AI proposes rule strategies, '
+                      'the app backtests them on 70% of candles '
+                      'and validates the top 5 on the held-out '
+                      '30% the AI never sees.')
+        self._tooltip(self.lab_save_btn,
+                      'Save the leaderboard rank shown at left to '
+                      'your private strategies.json. The best '
+                      'generalizer is often not rank #1.')
+        self._tooltip(self.saved_strategy_menu,
+                      'Your saved strategies (private, in '
+                      'strategies.json). Pick one to run or '
+                      'backtest.')
+        self._tooltip(self.strategy_run_btn,
+                      'Check the saved strategy against the last '
+                      'closed candle. Nothing trades without your '
+                      'approval in the dialog.')
+        self._tooltip(self.strategy_backtest_btn,
+                      'Replay the saved strategy over the full '
+                      'candle window, with luck check.')
+
         self._refresh_saved_strategy_menu()
         box = ctk.CTkTextbox(tab, font=MONO, wrap='none',
                              fg_color='#191d25', corner_radius=8,
