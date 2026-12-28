@@ -1213,8 +1213,8 @@ class PaperTradeCTkApp(ctk.CTk):
     def set_status(self, text, color=MUTED):
         self.status_label.configure(text=text, text_color=color)
         toast_worthy = color == RED or any(
-            word in text for word in
-            ('Bought', 'Sold', 'Placed', 'Alert #', 'filled',
+            word in text.lower() for word in
+            ('bought', 'sold', 'placed', 'price alert', 'filled',
              'triggered'))
         if toast_worthy and hasattr(self, 'toast_label'):
             self.toast_label.configure(text=text, text_color=color)
@@ -1285,6 +1285,18 @@ class PaperTradeCTkApp(ctk.CTk):
         side = ('sell' if self.order_type.get() in
                 ('Limit Sell', 'Stop', 'Take', 'Trail %')
                 else 'buy')
+        if side == 'sell' and not price:
+            self.trade_preview_label.configure(
+                text='Waiting for price...', text_color=MUTED)
+            return
+        if side == 'sell' and self.order_type.get() != 'Trail %':
+            try:
+                target = float(
+                    self.target_entry.get().strip().rstrip('%'))
+                if target > 0:
+                    price = target
+            except ValueError:
+                pass
         text, ok = trade_preview(
             dollars, coin, price, portfolio['cash'],
             held * price if price else 0, side=side)
@@ -1441,16 +1453,27 @@ class PaperTradeCTkApp(ctk.CTk):
         try:
             while True:
                 kind, payload = self._refresh_queue.get_nowait()
-                if kind == 'ok':
-                    self._apply_refresh(payload)
-                else:
-                    self._apply_refresh_error(payload)
+                try:
+                    if kind == 'ok':
+                        self._apply_refresh(payload)
+                    else:
+                        self._apply_refresh_error(payload)
+                except Exception as e:
+                    self._refreshing = False
+                    self.set_status(f'Refresh error: {e}', RED)
         except queue.Empty:
             pass
-        self.after(100, self._drain_refresh_queue)
+        finally:
+            self.after(100, self._drain_refresh_queue)
 
     def _apply_refresh_error(self, e):
         self._refreshing = False
+        try:
+            self.show_portfolio(self.load())
+            self.draw_chart()
+            self._update_trade_preview()
+        except Exception:
+            pass
         self.set_status(f'Error fetching prices: {e}', RED)
 
     def _apply_refresh(self, tickers):
@@ -1472,7 +1495,14 @@ class PaperTradeCTkApp(ctk.CTk):
             self.bell()
             self.set_status('  '.join(events), GREEN)
         else:
-            self.set_status('Prices updated.')
+            self.set_status(
+                'Prices updated. ' + ('Live stream connected.'
+                                      if self.ws_live
+                                      else 'Auto-refresh every 30s.'))
+        symbols = {ws_symbol(c) for c in self.coin_map}
+        if getattr(self, 'ws_app', None) is not None and \
+                symbols != getattr(self, 'ws_symbols', set()):
+            self.ws_app.close()
 
     def _tab_changed(self):
         name = self.tabs.get()
@@ -2048,6 +2078,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 # persist it now, since the next tick reloads.
                 self.save(portfolio)
             self.show_portfolio(portfolio)
+            self._update_trade_preview()
             self.draw_chart()
             if events:
                 self.bell()
@@ -3208,7 +3239,7 @@ class PaperTradeCTkApp(ctk.CTk):
 
     def _after_coin_change(self, message):
         self.rebuild_coin_menu()
-        self.refresh()  # also restarts the stream on the new coins
+        self.refresh_now()  # stream resubscribes in _apply_refresh
         self.set_view('coins')
         self.set_status(message, GREEN)
 
