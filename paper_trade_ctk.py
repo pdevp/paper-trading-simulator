@@ -173,6 +173,9 @@ class PaperTradeCTkApp(ctk.CTk):
         self.lab_result = None
         self.lab_queue = queue.Queue()
         self.lab_running = False
+        self._refreshing = False
+        self._refresh_pending = False
+        self._refresh_poller = False
         self.strategy_queue = queue.Queue()
         self.strategy_running = False
         self.strategy_backtesting = False

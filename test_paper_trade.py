@@ -3088,3 +3088,16 @@ class TestGuiHelpers(unittest.TestCase):
         _t, ok = gui.trade_preview(2000, 'BTC', 50000, 10000, 500,
                                    side='sell')
         self.assertFalse(ok)  # sell limited by holdings
+
+
+class TestHttpTimeouts(unittest.TestCase):
+    def test_fetch_tickers_timeout(self):
+        from unittest import mock
+        import paper_trade as pt
+        fake = mock.Mock()
+        fake.json.return_value = {'error': [], 'result': {
+            'XXBTZUSD': {'c': ['50000', '1'], 'o': '49000'}}}
+        with mock.patch.object(pt.requests, 'get',
+                               return_value=fake) as get:
+            pt.fetch_tickers(['BTC'])
+        self.assertEqual(get.call_args.kwargs.get('timeout'), 10)
