@@ -3065,3 +3065,24 @@ class TestExportPython(unittest.TestCase):
         self.assertIn("'compare_window': 20", code)
         self.assertIn("MINUTES = 10080", code)
         self.assertNotIn('import ai_strategy', code)
+
+
+class TestGuiHelpers(unittest.TestCase):
+    def test_badge_names(self):
+        import paper_trade_ctk as gui
+        pf = {'orders': [{'status': 'pending'}],
+              'alerts': [{'status': 'active'},
+                         {'status': 'triggered'}]}
+        names = gui.badge_names(pf, lab_running=True)
+        self.assertEqual(names['orders'], 'Orders (1)')
+        self.assertEqual(names['alerts'], 'Alerts (1)')
+        self.assertTrue(names['lab'].startswith('Lab'))
+
+    def test_trade_preview_both_sides(self):
+        import paper_trade_ctk as gui
+        text, ok = gui.trade_preview(100, 'BTC', 50000, 10000, 500)
+        self.assertTrue(ok)
+        self.assertIn('Buy', text)
+        self.assertIn('Sell', text)
+        _text, ok = gui.trade_preview(99999, 'BTC', 50000, 100, 50)
+        self.assertFalse(ok)

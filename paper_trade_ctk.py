@@ -111,6 +111,38 @@ TAB_NAMES = {'history': 'History', 'report': 'Report',
              'builder': 'Strategy Builder'}
 
 
+def badge_names(portfolio, lab_running=False):
+    """Pure: tab display names with counts (headless-testable)."""
+    names = dict(TAB_NAMES)
+    orders = len([o for o in portfolio.get('orders', [])
+                  if o.get('status') == 'pending'])
+    alerts = len([a for a in portfolio.get('alerts', [])
+                  if a.get('status') == 'active'])
+    if orders:
+        names['orders'] = f'Orders ({orders})'
+    if alerts:
+        names['alerts'] = f'Alerts ({alerts})'
+    if lab_running:
+        names['lab'] = 'Lab \u25cf'
+    return names
+
+
+def trade_preview(dollars, coin, price, cash, held_value):
+    """Pure: (text, ok) preview showing both sides explicitly."""
+    if dollars <= 0:
+        return 'Amount must be more than $0.', False
+    if dollars > cash and dollars > held_value:
+        return (f'Exceeds cash (${cash:,.2f}) and holdings '
+                f'(${held_value:,.2f}).'), False
+    if not price:
+        return f"Fee \u2248 ${dollars * FEE_RATE:,.2f}", True
+    buy_amt = dollars * (1 - FEE_RATE) / price
+    sell_amt = dollars / price
+    return (f'Buy \u2248 {buy_amt:.8f} {coin} \u00b7 '
+            f'Sell {sell_amt:.8f} {coin} \u2192 '
+            f'${dollars * (1 - FEE_RATE):,.2f} after fee'), True
+
+
 class PaperTradeCTkApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -392,7 +424,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self.cash_label.pack(anchor='e')
         actions = ctk.CTkFrame(right, fg_color='transparent')
         actions.pack(anchor='e', pady=(GAP_SM, 0))
-        self._button(actions, 'Refresh now', self.refresh).pack(
+        self._button(actions, 'Refresh now', self.refresh_now).pack(
             side='left', padx=(0, GAP_SM))
         self._button(actions, 'Export', self.gui_export).pack(
             side='left', padx=(0, GAP_SM))
@@ -530,6 +562,8 @@ class PaperTradeCTkApp(ctk.CTk):
             inner, '', size=10, color=MUTED)
         self.trade_hint_label.grid(row=6, column=0, columnspan=2,
                                    sticky='w', pady=(4, 0))
+        self.target_entry.bind(
+            '<KeyRelease>', lambda _e: self._validate_target())
         self._order_type_changed('Limit Buy')
 
         # Allocation bars (the Tkinter GUI's donut, as bars).
@@ -1176,7 +1210,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self.status_label.configure(text=text, text_color=color)
         if color in (GREEN, RED) and hasattr(self, 'toast_label'):
             self.toast_label.configure(text=text, text_color=color)
-            self.toast_label.place(relx=0.99, rely=0.07, anchor='ne')
+            self.toast_label.place(relx=0.99, rely=0.92, anchor='se')
             self.toast_label.lift()
             if getattr(self, '_toast_job', None):
                 self.after_cancel(self._toast_job)
@@ -1190,7 +1224,15 @@ class PaperTradeCTkApp(ctk.CTk):
 
     def _set_amount_max(self):
         portfolio = self.load()
-        self.set_amount(f"{portfolio['cash']:.2f}")
+        coin = self.coin_var.get()
+        value = self.order_type.get()
+        if value in ('Limit Sell', 'Stop', 'Take', 'Trail %'):
+            held = max(0.0, portfolio['holdings'].get(coin, 0)
+                       - reserved_amount(portfolio, coin))
+            price = self.prices.get(coin, 0)
+            self.set_amount(f'{held * price:.2f}')
+        else:
+            self.set_amount(f"{portfolio['cash']:.2f}")
 
     def _update_trade_preview(self):
         """Live fill preview + inline validation under the panel."""
@@ -1199,7 +1241,7 @@ class PaperTradeCTkApp(ctk.CTk):
         text = self.amount_entry.get().strip()
         if not text:
             self.trade_preview_label.configure(text='', text_color=MUTED)
-            self.amount_entry.configure(border_color='#3a4157')
+            self.amount_entry.configure(border_color=CARD_BORDER)
             return
         try:
             dollars = float(text)
@@ -1213,31 +1255,21 @@ class PaperTradeCTkApp(ctk.CTk):
             self.trade_preview_label.configure(
                 text='Amount must be more than $0.', text_color=RED)
             return
+        if self.order_type.get().startswith('Alert'):
+            self.amount_entry.configure(border_color=CARD_BORDER)
+            self.trade_preview_label.configure(
+                text='Alerts need no amount.', text_color=MUTED)
+            return
         portfolio = self.load()
-        held = portfolio['holdings'].get(coin, 0)
-        if price and held * price >= dollars and dollars > portfolio['cash']:
-            self.trade_preview_label.configure(
-                text=f"Sell \u2248 {dollars/price:.8f} {coin} "
-                     f"\u2192 ${dollars*(1-FEE_RATE):,.2f} after fee",
-                text_color=MUTED)
-            return
-        if dollars > portfolio['cash']:
-            self.trade_preview_label.configure(
-                text=f"Exceeds cash (${portfolio['cash']:,.2f} "
-                     f"available) — Sell uses holdings instead.",
-                text_color=RED)
-            return
-        if price:
-            amount = dollars * (1 - FEE_RATE) / price
-            self.trade_preview_label.configure(
-                text=f"Est. fill \u2248 {amount:.8f} {coin} "
-                     f"\u00b7 fee \u2248 ${dollars * FEE_RATE:,.2f} "
-                     f"at {format_price(price)}",
-                text_color=MUTED)
-        else:
-            self.trade_preview_label.configure(
-                text=f"Fee \u2248 ${dollars * FEE_RATE:,.2f}",
-                text_color=MUTED)
+        held = max(0.0, portfolio['holdings'].get(coin, 0)
+                   - reserved_amount(portfolio, coin))
+        text, ok = trade_preview(
+            dollars, coin, price, portfolio['cash'],
+            held * price if price else 0)
+        self.amount_entry.configure(
+            border_color=CARD_BORDER if ok else RED)
+        self.trade_preview_label.configure(
+            text=text, text_color=MUTED if ok else RED)
 
     def _order_type_changed(self, value):
         hints = {
@@ -1268,6 +1300,18 @@ class PaperTradeCTkApp(ctk.CTk):
         self.order_submit_btn.configure(text=f'Place {value}')
         self.trade_hint_label.configure(text=hint)
 
+    def _validate_target(self):
+        text = self.target_entry.get().strip().rstrip('%')
+        try:
+            ok = float(text) > 0
+        except ValueError:
+            ok = False
+        self.target_entry.configure(
+            border_color=CARD_BORDER if ok or not text else RED)
+        self.order_submit_btn.configure(
+            state='normal' if ok else 'disabled')
+        return ok
+
     def _submit_order(self):
         value = self.order_type.get()
         if value == 'Limit Buy':
@@ -1297,24 +1341,17 @@ class PaperTradeCTkApp(ctk.CTk):
 
     def _update_tab_badges(self, portfolio):
         try:
-            orders = len([o for o in portfolio.get('orders', [])
-                          if o.get('status') == 'pending'])
-            alerts = len([a for a in portfolio.get('alerts', [])
-                          if a.get('status') == 'active'])
-            names = dict(TAB_NAMES)
-            if orders:
-                names['orders'] = f'Orders ({orders})'
-            if alerts:
-                names['alerts'] = f'Alerts ({alerts})'
-            if getattr(self, 'lab_running', False):
-                names['lab'] = 'Lab \u25cf'
-            if names == getattr(self, '_tab_names_live', None):
-                return
+            names = badge_names(
+                portfolio, getattr(self, 'lab_running', False))
             old = getattr(self, '_tab_names_live', TAB_NAMES)
+            if names == old:
+                return
             for view, new_name in names.items():
                 if old.get(view) != new_name:
                     self.tabs.rename(old[view], new_name)
             self._tab_names_live = names
+            if old.get(self.view) != names.get(self.view):
+                self.tabs.set(names[self.view])
         except Exception:
             pass
 
@@ -1357,15 +1394,43 @@ class PaperTradeCTkApp(ctk.CTk):
         self.destroy()
 
     def refresh_now(self):
+        """Fetch tickers off-thread; apply everything on main."""
         if getattr(self, '_refreshing', False):
             return
         self._refreshing = True
+        coin_map = dict(self.coin_map)
         def work():
             try:
-                self.refresh()
-            finally:
-                self._refreshing = False
+                tickers = fetch_tickers(list(coin_map), coin_map)
+                self.after(0, lambda: self._apply_refresh(tickers))
+            except Exception as e:
+                self.after(0, lambda e=e: self._apply_refresh_error(e))
         threading.Thread(target=work, daemon=True).start()
+
+    def _apply_refresh_error(self, e):
+        self._refreshing = False
+        self.set_status(f'Error fetching prices: {e}', RED)
+
+    def _apply_refresh(self, tickers):
+        self._refreshing = False
+        self.tickers = tickers
+        self.prices = {c: t['price'] for c, t in tickers.items()}
+        self._last_update = time.time()
+        self.chart_cache.clear()
+        portfolio = self.load()
+        peaks = trailing_order_state(portfolio)
+        events = process_orders_and_alerts(portfolio, self.prices)
+        snapshot = record_value_snapshot(portfolio, self.prices)
+        if events or snapshot or trailing_order_state(portfolio) != peaks:
+            self.save(portfolio)
+        self.show_portfolio(portfolio)
+        self.draw_chart()
+        self._update_trade_preview()
+        if events:
+            self.bell()
+            self.set_status('  '.join(events), GREEN)
+        else:
+            self.set_status('Prices updated.')
 
     def _tab_changed(self):
         name = self.tabs.get()
@@ -1843,7 +1908,7 @@ class PaperTradeCTkApp(ctk.CTk):
             self.ws_app.close()
 
     def auto_refresh(self):
-        self.refresh()
+        self.refresh_now()
         self.after(REFRESH_MS, self.auto_refresh)
 
     def start_stream(self):
