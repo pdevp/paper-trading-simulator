@@ -1214,7 +1214,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self.status_label.configure(text=text, text_color=color)
         toast_worthy = color == RED or any(
             word in text.lower() for word in
-            ('bought', 'sold', 'placed', 'price alert', 'filled',
+            ('bought', 'sold', 'placed', 'price alert', 'alert #', 'filled',
              'triggered'))
         if toast_worthy and hasattr(self, 'toast_label'):
             self.toast_label.configure(text=text, text_color=color)
@@ -1285,10 +1285,6 @@ class PaperTradeCTkApp(ctk.CTk):
         side = ('sell' if self.order_type.get() in
                 ('Limit Sell', 'Stop', 'Take', 'Trail %')
                 else 'buy')
-        if side == 'sell' and not price:
-            self.trade_preview_label.configure(
-                text='Waiting for price...', text_color=MUTED)
-            return
         if side == 'sell' and self.order_type.get() != 'Trail %':
             try:
                 target = float(
@@ -1297,6 +1293,11 @@ class PaperTradeCTkApp(ctk.CTk):
                     price = target
             except ValueError:
                 pass
+        if side == 'sell' and not price:
+            self.amount_entry.configure(border_color=CARD_BORDER)
+            self.trade_preview_label.configure(
+                text='Waiting for price...', text_color=MUTED)
+            return
         text, ok = trade_preview(
             dollars, coin, price, portfolio['cash'],
             held * price if price else 0, side=side)
@@ -1435,6 +1436,7 @@ class PaperTradeCTkApp(ctk.CTk):
     def refresh_now(self):
         """Fetch tickers off-thread; apply everything on main."""
         if getattr(self, '_refreshing', False):
+            self._refresh_pending = True
             return
         self._refreshing = True
         coin_map = dict(self.coin_map)
@@ -1468,6 +1470,9 @@ class PaperTradeCTkApp(ctk.CTk):
 
     def _apply_refresh_error(self, e):
         self._refreshing = False
+        if getattr(self, '_refresh_pending', False):
+            self._refresh_pending = False
+            self.after(50, self.refresh_now)
         try:
             self.show_portfolio(self.load())
             self.draw_chart()
@@ -1478,6 +1483,9 @@ class PaperTradeCTkApp(ctk.CTk):
 
     def _apply_refresh(self, tickers):
         self._refreshing = False
+        if getattr(self, '_refresh_pending', False):
+            self._refresh_pending = False
+            self.after(50, self.refresh_now)
         self.tickers = tickers
         self.prices = {c: t['price'] for c, t in tickers.items()}
         self._last_update = time.time()
@@ -1930,54 +1938,6 @@ class PaperTradeCTkApp(ctk.CTk):
             self.coin_pair_entry.insert(0, coin_map[symbol][0])
 
     # ---------- refresh / stream ----------
-
-    def refresh(self):
-        self.chart_cache.clear()
-        portfolio = self.load()
-        events = []
-        try:
-            self.coin_map = get_coins(portfolio)
-            if self.coin_var.get() not in self.coin_map:
-                self.select_coin(default_coin(self.coin_map))
-            self.coin_menu.configure(values=list(self.coin_map))
-            self.coin_menu.set(self.coin_var.get())
-            if hasattr(self, 'builder_coin'):
-                self.builder_coin.configure(
-                    values=list(self.coin_map))
-                if self.builder_coin.get() not in self.coin_map:
-                    self.builder_coin.set(
-                        default_coin(self.coin_map))
-            self.tickers = fetch_tickers(list(self.coin_map),
-                                         self.coin_map)
-            self.prices = {coin: t['price']
-                           for coin, t in self.tickers.items()}
-            self._last_update = time.time()
-            # The GUI is the engine: every refresh checks limit
-            # orders and price alerts against the fresh prices.
-            peaks_before = trailing_order_state(portfolio)
-            events = process_orders_and_alerts(portfolio, self.prices)
-            snapshot = record_value_snapshot(portfolio, self.prices)
-            # A trailing stop's peak can rise with no event; save it
-            # or the next reload forgets the peak.
-            if (events or snapshot
-                    or trailing_order_state(portfolio) != peaks_before):
-                self.save(portfolio)
-            self.set_status(
-                'Prices updated. ' + ('Live stream connected.'
-                                      if self.ws_live
-                                      else 'Auto-refresh every 30s.'))
-        except (requests.exceptions.RequestException, KrakenError) as e:
-            self.set_status(f'Error fetching prices: {e}', RED)
-        self.show_portfolio(portfolio)
-        self.draw_chart()
-        if events:
-            self.bell()
-            self.set_status('  '.join(events), GREEN)
-        # Coin list changed? Restart the stream so it subscribes to
-        # exactly the current coins (the thread reconnects itself).
-        symbols = {ws_symbol(c) for c in self.coin_map}
-        if self.ws_app is not None and symbols != self.ws_symbols:
-            self.ws_app.close()
 
     def auto_refresh(self):
         self.refresh_now()
