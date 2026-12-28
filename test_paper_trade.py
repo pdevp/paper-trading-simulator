@@ -6,6 +6,7 @@ Run with:  python -m unittest test_paper_trade -v
 import json
 import os
 import tempfile
+import importlib.util
 import unittest
 import zipfile
 from unittest.mock import Mock, patch
@@ -3067,9 +3068,10 @@ class TestExportPython(unittest.TestCase):
         self.assertNotIn('import ai_strategy', code)
 
 
-@unittest.skipUnless(
-    __import__('importlib.util').util.find_spec('customtkinter'),
-    'customtkinter not installed')
+HAS_CTK = importlib.util.find_spec('customtkinter') is not None
+
+
+@unittest.skipUnless(HAS_CTK, 'customtkinter not installed')
 class TestGuiHelpers(unittest.TestCase):
     def test_badge_names(self):
         import paper_trade_ctk as gui
@@ -3093,19 +3095,6 @@ class TestGuiHelpers(unittest.TestCase):
         self.assertFalse(ok)  # sell limited by holdings
 
 
-class TestHttpTimeouts(unittest.TestCase):
-    def test_fetch_tickers_timeout(self):
-        from unittest import mock
-        import paper_trade as pt
-        fake = mock.Mock()
-        fake.json.return_value = {'error': [], 'result': {
-            'XXBTZUSD': {'c': ['50000', '1'], 'o': '49000'}}}
-        with mock.patch.object(pt.requests, 'get',
-                               return_value=fake) as get:
-            pt.fetch_tickers(['BTC'])
-        self.assertEqual(get.call_args.kwargs.get('timeout'), 10)
-
-
 class TestAllFetchTimeouts(unittest.TestCase):
     def test_all_kraken_fetches_pass_timeout(self):
         from unittest import mock
@@ -3126,9 +3115,7 @@ class TestAllFetchTimeouts(unittest.TestCase):
             fake.json.return_value = payload
             with mock.patch.object(pt.requests, 'get',
                                    return_value=fake) as get:
-                try:
-                    call()
-                except Exception:
-                    pass
+                result = call()
+            self.assertIsNotNone(result)
             self.assertEqual(
                 get.call_args.kwargs.get('timeout'), expected)
