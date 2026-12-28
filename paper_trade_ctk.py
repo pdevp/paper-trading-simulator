@@ -1303,6 +1303,8 @@ class PaperTradeCTkApp(ctk.CTk):
                 names['alerts'] = f'Alerts ({alerts})'
             if getattr(self, 'lab_running', False):
                 names['lab'] = 'Lab \u25cf'
+            if names == getattr(self, '_tab_names_live', None):
+                return
             seg = self.tabs._segmented_button
             current = self.tabs.get()
             seg.configure(values=list(names.values()))
