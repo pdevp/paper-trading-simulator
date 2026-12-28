@@ -454,9 +454,10 @@ class PaperTradeCTkApp(ctk.CTk):
         for i, dollars in enumerate((25, 100, 500, 1000)):
             self._button(amount_row, f'${dollars}',
                          lambda d=dollars: self.set_amount(d),
-                         width=52).pack(
-                             side='left',
-                             padx=(0, GAP_SM if i < 3 else 0))
+                         width=46).pack(side='left',
+                                        padx=(0, GAP_SM))
+        self._button(amount_row, 'Max', self._set_amount_max,
+                     width=46).pack(side='left')
         action_row = ctk.CTkFrame(inner, fg_color='transparent')
         action_row.grid(row=2, column=0, columnspan=2, sticky='ew',
                         pady=(GAP, 0))
@@ -474,48 +475,48 @@ class PaperTradeCTkApp(ctk.CTk):
             font=ctk.CTkFont(size=14, weight='bold'),
             fg_color=RED_BTN, hover_color='#b53a3a')
         self.sell_btn.grid(row=0, column=1, sticky='ew', padx=(4, 0))
-        self._label(inner, 'Limit & protective orders, price alerts',
-                    size=11, bold=True, color=MUTED).grid(
-                        row=3, column=0, columnspan=2, sticky='w',
-                        pady=(GAP, 6))
+        self.trade_preview_label = self._label(
+            inner, '', size=11, color=MUTED)
+        self.trade_preview_label.grid(row=7, column=0, columnspan=2,
+                                      sticky='w', pady=(6, 0))
+        self.amount_entry.bind('<KeyRelease>',
+                               lambda _e: self._update_trade_preview())
+        self.amount_entry.bind('<FocusIn>',
+                               lambda _e: self.amount_entry.select_range(0, 'end'))
+        # Order-type selector replaces seven equal-weight buttons:
+        # one contextual target field whose label says what it
+        # means (price vs % drop), one submit button.
+        self._label(inner, 'Orders & alerts', size=11, bold=True,
+                    color=MUTED).grid(row=3, column=0, columnspan=2,
+                                      sticky='w', pady=(GAP, 6))
+        self.order_type = ctk.CTkSegmentedButton(
+            inner,
+            values=['Limit Buy', 'Limit Sell', 'Stop Loss',
+                    'Take Profit', 'Trail %', 'Alert ▲',
+                    'Alert ▼'],
+            command=self._order_type_changed,
+            font=ctk.CTkFont(size=11), height=28,
+            selected_color=ACCENT, selected_hover_color=ACCENT_HOVER)
+        self.order_type.set('Limit Buy')
+        self.order_type.grid(row=4, column=0, columnspan=2,
+                             sticky='ew')
         target_row = ctk.CTkFrame(inner, fg_color='transparent')
-        target_row.grid(row=4, column=0, columnspan=2, sticky='ew')
-        self._label(target_row, 'Target $').pack(side='left',
-                                                 padx=(0, GAP_SM))
-        self.target_entry = self._entry(target_row, width=130,
-                                        placeholder='Price (Trail %: %)')
-        self.target_entry.pack(side='left')
-        self._label(target_row,
-                    'Limit/alerts use price; Trail % uses % drop',
-                    size=10, color=MUTED).pack(side='left',
-                                               padx=(GAP, 0))
-        limit_row = ctk.CTkFrame(inner, fg_color='transparent')
-        limit_row.grid(row=5, column=0, columnspan=2, sticky='ew',
-                       pady=(GAP, 0))
-        for col in range(4):
-            limit_row.grid_columnconfigure(col, weight=1)
-        for col, (text, command) in enumerate([
-                ('Limit Buy', lambda: self.limit_order('buy')),
-                ('Limit Sell', lambda: self.limit_order('sell')),
-                ('Alert Above', lambda: self.price_alert('above')),
-                ('Alert Below', lambda: self.price_alert('below'))]):
-            self._button(limit_row, text, command).grid(
-                row=0, column=col, sticky='ew',
-                padx=(0 if col == 0 else 4, 0 if col == 3 else 4))
-        protective_row = ctk.CTkFrame(inner, fg_color='transparent')
-        protective_row.grid(row=6, column=0, columnspan=2, sticky='ew',
-                            pady=(GAP_SM, 0))
-        for col in range(3):
-            protective_row.grid_columnconfigure(col, weight=1)
-        for col, (text, kind) in enumerate([
-                ('Stop Loss', 'stop_loss'),
-                ('Take Profit', 'take_profit'),
-                ('Trail %', 'trailing_stop')]):
-            self._button(
-                protective_row, text,
-                lambda kind=kind: self.protective_order(kind)).grid(
-                    row=0, column=col, sticky='ew',
-                    padx=(0 if col == 0 else 4, 0 if col == 2 else 4))
+        target_row.grid(row=5, column=0, columnspan=2, sticky='ew',
+                        pady=(GAP_SM, 0))
+        self.target_label = self._label(target_row, 'Target price $')
+        self.target_label.pack(side='left', padx=(0, GAP_SM))
+        self.target_entry = self._entry(target_row, width=120,
+                                        placeholder='Price')
+        self.target_entry.pack(side='left', padx=(0, GAP_SM))
+        self.order_submit_btn = self._button(
+            target_row, 'Place Limit Buy', self._submit_order,
+            accent=True, width=150)
+        self.order_submit_btn.pack(side='left')
+        self.trade_hint_label = self._label(
+            inner, '', size=10, color=MUTED)
+        self.trade_hint_label.grid(row=6, column=0, columnspan=2,
+                                   sticky='w', pady=(4, 0))
+        self._order_type_changed('Limit Buy')
 
         # Allocation bars (the Tkinter GUI's donut, as bars).
         alloc_card = self._card(left)
@@ -1159,6 +1160,96 @@ class PaperTradeCTkApp(ctk.CTk):
     def set_amount(self, dollars):
         self.amount_entry.delete(0, 'end')
         self.amount_entry.insert(0, str(dollars))
+        self._update_trade_preview()
+
+    def _set_amount_max(self):
+        portfolio = self.load()
+        self.set_amount(f"{portfolio['cash']:.2f}")
+
+    def _update_trade_preview(self):
+        """Live fill preview + inline validation under the panel."""
+        coin = self.coin_var.get()
+        price = self.prices.get(coin)
+        text = self.amount_entry.get().strip()
+        if not text:
+            self.trade_preview_label.configure(text='', text_color=MUTED)
+            self.amount_entry.configure(border_color=ACCENT)
+            return
+        try:
+            dollars = float(text)
+        except ValueError:
+            self.trade_preview_label.configure(
+                text='Enter a dollar amount, e.g. 100',
+                text_color=RED)
+            return
+        if dollars <= 0:
+            self.trade_preview_label.configure(
+                text='Amount must be more than $0.', text_color=RED)
+            return
+        portfolio = self.load()
+        if dollars > portfolio['cash']:
+            self.trade_preview_label.configure(
+                text=f"Exceeds cash (${portfolio['cash']:,.2f} "
+                     f"available) — Sell uses holdings instead.",
+                text_color=RED)
+            return
+        if price:
+            amount = dollars * (1 - FEE_RATE) / price
+            self.trade_preview_label.configure(
+                text=f"Est. fill \u2248 {amount:.8f} {coin} "
+                     f"\u00b7 fee \u2248 ${dollars * FEE_RATE:,.2f} "
+                     f"at {format_price(price)}",
+                text_color=MUTED)
+        else:
+            self.trade_preview_label.configure(
+                text=f"Fee \u2248 ${dollars * FEE_RATE:,.2f}",
+                text_color=MUTED)
+
+    def _order_type_changed(self, value):
+        hints = {
+            'Limit Buy': ('Target price $', 'Price',
+                          'Buys when price falls to target; '
+                          'cash reserved up front.'),
+            'Limit Sell': ('Target price $', 'Price',
+                           'Sells when price rises to target; '
+                           'coin reserved up front.'),
+            'Stop Loss': ('Stop price $', 'Price',
+                          'Sells if price falls to the stop.'),
+            'Take Profit': ('Target price $', 'Price',
+                            'Sells if price rises to target.'),
+            'Trail %': ('Trail drop %', '% drop',
+                        'Sells after a fall of this % from the '
+                        'highest price since placing.'),
+            'Alert \u25b2': ('Alert price $', 'Price',
+                              'One-time alert when price rises '
+                              'to target. No amount needed.'),
+            'Alert \u25bc': ('Alert price $', 'Price',
+                              'One-time alert when price falls '
+                              'to target. No amount needed.'),
+        }
+        label, placeholder, hint = hints.get(value, hints['Limit Buy'])
+        self.target_label.configure(text=label)
+        self.target_entry.configure(placeholder_text=placeholder)
+        self.order_submit_btn.configure(text=f'Place {value}')
+        self.trade_hint_label.configure(text=hint)
+
+    def _submit_order(self):
+        value = self.order_type.get()
+        if value == 'Limit Buy':
+            self.limit_order('buy')
+        elif value == 'Limit Sell':
+            self.limit_order('sell')
+        elif value == 'Stop Loss':
+            self.protective_order('stop_loss')
+        elif value == 'Take Profit':
+            self.protective_order('take_profit')
+        elif value == 'Trail %':
+            self.protective_order('trailing_stop')
+        elif value == 'Alert \u25b2':
+            self.price_alert('above')
+        elif value == 'Alert \u25bc':
+            self.price_alert('below')
+
 
     def _tab_changed(self):
         name = self.tabs.get()
@@ -1177,6 +1268,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self.coin_var.set(coin)
         self.coin_menu.set(coin)
         self.show_selected_price()
+        self._update_trade_preview()
         self.draw_chart()
 
     def show_selected_price(self):
