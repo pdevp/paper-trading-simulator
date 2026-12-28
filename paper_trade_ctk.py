@@ -25,6 +25,8 @@ from datetime import datetime
 import queue
 import sys
 import threading
+import json as _json
+import os as _os
 import time
 import tkinter as tk
 from tkinter import messagebox
@@ -356,6 +358,17 @@ class PaperTradeCTkApp(ctk.CTk):
         self.live_label = self._label(status_frame, '○ polling',
                                       bold=True, color=MUTED)
         self.live_label.pack(side='right')
+        self.toast_label = ctk.CTkLabel(
+            self, text='', fg_color=CARD, corner_radius=8,
+            font=ctk.CTkFont(size=12, weight='bold'),
+            padx=12, pady=8, wraplength=420)
+        self._last_update = None
+        self.after(1000, self._tick_live_age)
+        self.bind_all('<Control-r>', lambda _e: self.refresh_now())
+        self.bind_all('<Control-f>',
+                      lambda _e: self.amount_entry.focus_set())
+        self.protocol('WM_DELETE_WINDOW', self._on_close)
+        self.after(300, self._restore_gui_state)
 
     def _build_header(self):
         header = self._card(self)
@@ -794,6 +807,10 @@ class PaperTradeCTkApp(ctk.CTk):
                                         self.gui_run_lab, accent=True,
                                         width=76)
         self.lab_run_btn.pack(side='left', padx=(0, GAP_SM))
+        self.lab_cancel_btn = self._button(
+            btn_row, 'Cancel', self._cancel_lab, width=64)
+        self.lab_cancel_btn.configure(state='disabled')
+        self.lab_cancel_btn.pack(side='left', padx=(0, GAP_SM))
         # Save any leaderboard rank, not just #1: the best
         # generalizer (multi-coin median) often sits lower.
         self._label(btn_row, 'Save rank #').pack(side='left',
@@ -1156,6 +1173,14 @@ class PaperTradeCTkApp(ctk.CTk):
 
     def set_status(self, text, color=MUTED):
         self.status_label.configure(text=text, text_color=color)
+        if color in (GREEN, RED) and hasattr(self, 'toast_label'):
+            self.toast_label.configure(text=text, text_color=color)
+            self.toast_label.place(relx=0.99, rely=0.07, anchor='ne')
+            self.toast_label.lift()
+            if getattr(self, '_toast_job', None):
+                self.after_cancel(self._toast_job)
+            self._toast_job = self.after(
+                6000, lambda: self.toast_label.place_forget())
 
     def set_amount(self, dollars):
         self.amount_entry.delete(0, 'end')
@@ -1251,9 +1276,76 @@ class PaperTradeCTkApp(ctk.CTk):
             self.price_alert('below')
 
 
+    def _tick_live_age(self):
+        if getattr(self, '_last_update', None):
+            age = int(time.time() - self._last_update)
+            state = '\u25cf LIVE' if getattr(self, 'ws_live', False) \
+                else '\u25cb polling'
+            self.live_label.configure(
+                text=f'{state} \u00b7 updated {age}s ago')
+        self.after(1000, self._tick_live_age)
+        self.bind_all('<Control-r>', lambda _e: self.refresh_now())
+        self.bind_all('<Control-f>',
+                      lambda _e: self.amount_entry.focus_set())
+        self.protocol('WM_DELETE_WINDOW', self._on_close)
+        self.after(300, self._restore_gui_state)
+
+    def _update_tab_badges(self, portfolio):
+        try:
+            orders = len([o for o in portfolio.get('orders', [])
+                          if o.get('status') == 'pending'])
+            alerts = len([a for a in portfolio.get('alerts', [])
+                          if not a.get('triggered')])
+            names = dict(TAB_NAMES)
+            if orders:
+                names['orders'] = f'Orders ({orders})'
+            if alerts:
+                names['alerts'] = f'Alerts ({alerts})'
+            if getattr(self, 'lab_running', False):
+                names['lab'] = 'Lab \u25cf'
+            seg = self.tabs._segmented_button
+            current = self.tabs.get()
+            seg.configure(values=list(names.values()))
+            # keep selection by view
+            self.tabs.set(names.get(self.view, current))
+            self._tab_names_live = names
+        except Exception:
+            pass
+
+    def _save_gui_state(self):
+        try:
+            state = {'coin': self.coin_var.get(), 'view': self.view,
+                     'chart_range': self.chart_range,
+                     'chart_style': self.chart_style}
+            with open('gui_state.json', 'w') as f:
+                _json.dump(state, f)
+        except Exception:
+            pass
+
+    def _restore_gui_state(self):
+        try:
+            with open('gui_state.json') as f:
+                state = _json.load(f)
+            if state.get('coin') in self.coin_map:
+                self.select_coin(state['coin'])
+            if state.get('chart_range') in CHART_RANGES:
+                self.chart_range = state['chart_range']
+            if state.get('view') in TAB_NAMES:
+                self.set_view(state['view'])
+        except Exception:
+            pass
+
+    def _on_close(self):
+        self._save_gui_state()
+        self.destroy()
+
+    def refresh_now(self):
+        threading.Thread(target=self.refresh, daemon=True).start()
+
     def _tab_changed(self):
         name = self.tabs.get()
-        for view, tab_name in TAB_NAMES.items():
+        for view, tab_name in getattr(
+                self, '_tab_names_live', TAB_NAMES).items():
             if tab_name == name:
                 self.view = view
                 break
@@ -1261,7 +1353,8 @@ class PaperTradeCTkApp(ctk.CTk):
 
     def set_view(self, view):
         self.view = view
-        self.tabs.set(TAB_NAMES[view])
+        self.tabs.set(getattr(self, '_tab_names_live',
+                              TAB_NAMES)[view])
         self.show_list(self.load())
 
     def select_coin(self, coin):
@@ -1309,6 +1402,7 @@ class PaperTradeCTkApp(ctk.CTk):
     # ---------- display ----------
 
     def show_portfolio(self, portfolio):
+        self._update_tab_badges(portfolio)
         # Holdings show total coin owned: available + reserved.
         holdings = {}
         for coin in get_coins(portfolio):
@@ -1386,8 +1480,9 @@ class PaperTradeCTkApp(ctk.CTk):
                     fg_color=PANEL if i % 2 else 'transparent',
                     corner_radius=6)
                 frame.grid(row=i, column=0, sticky='ew', pady=2)
-                labels = self._holdings_cols(
-                    frame, list(row[:6]), color=color)
+                labels = self._holdings_cols(frame, list(row[:6]))
+                labels[5].configure(text_color=color)
+                labels[3].configure(text_color=color)
                 self._holding_rows[coin] = (frame, labels)
                 if coin in self.coin_map:
                     for widget in [frame] + labels:
@@ -1409,9 +1504,9 @@ class PaperTradeCTkApp(ctk.CTk):
             for label, value in zip(labels, row[:6]):
                 if label.cget('text') != value:
                     label.configure(text=value)
-            if labels[0].cget('text_color') != row[6]:
-                for label in labels:
-                    label.configure(text_color=row[6])
+            if labels[5].cget('text_color') != row[6]:
+                labels[5].configure(text_color=row[6])
+                labels[3].configure(text_color=row[6])
 
     def _fit_holdings_rows(self):
         """Fold rows that don't fit into a '+N more' line.
@@ -1690,6 +1785,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 if self.builder_coin.get() not in self.coin_map:
                     self.builder_coin.set(
                         default_coin(self.coin_map))
+            self._last_update = time.time()
             self.tickers = fetch_tickers(list(self.coin_map),
                                          self.coin_map)
             self.prices = {coin: t['price']
@@ -1792,6 +1888,7 @@ class PaperTradeCTkApp(ctk.CTk):
         except queue.Empty:
             pass
         if updates:
+            self._last_update = time.time()
             for coin, tick in updates.items():
                 if coin in self.coin_map:
                     self.tickers[coin] = tick
@@ -1891,6 +1988,18 @@ class PaperTradeCTkApp(ctk.CTk):
                             'pad_top': pad_top,
                             'bottom': height - pad_bottom}
         color = GREEN if closes[-1] >= closes[0] else RED
+        for frac in (0.25, 0.5, 0.75):
+            price = low + span * frac
+            y = y_of(price)
+            canvas.create_line(pad_x, y, width - pad_x, y,
+                               fill='#262b3a')
+            canvas.create_text(width - pad_x - 2, y - 7, anchor='e',
+                               fill=MUTED, font=('Consolas', 8),
+                               text=format_price(price))
+        # Last-price dashed line
+        y_last = y_of(closes[-1])
+        canvas.create_line(pad_x, y_last, width - pad_x, y_last,
+                           fill=color, dash=(4, 4))
 
         # Volume bars in the bottom ~18% of the plot, behind price.
         if self.show_volume:
@@ -2320,6 +2429,9 @@ class PaperTradeCTkApp(ctk.CTk):
         self.lab_result = None
         self.lab_lines = []
         self.lab_run_btn.configure(state='disabled', text='Running...')
+        self._lab_cancel = False
+        if hasattr(self, 'lab_cancel_btn'):
+            self.lab_cancel_btn.configure(state='normal')
         self._update_strategy_buttons()
         self.lab_save_btn.configure(state='disabled')
         self.lab_rank_entry.configure(state='disabled')
@@ -2340,7 +2452,8 @@ class PaperTradeCTkApp(ctk.CTk):
                     progress=lambda line: self.lab_queue.put(
                         ('line', line)),
                     interval=interval, validate_coins=multi,
-                    coin_map=coin_map)
+                    coin_map=coin_map,
+                    cancel_check=lambda: getattr(self, '_lab_cancel', False))
                 self.lab_queue.put(('done', result))
             except (requests.exceptions.RequestException, KrakenError,
                     ai_strategy.LabError) as e:
@@ -2350,6 +2463,10 @@ class PaperTradeCTkApp(ctk.CTk):
 
         threading.Thread(target=work, daemon=True).start()
         self.after(200, self._drain_lab_queue)
+
+    def _cancel_lab(self):
+        self._lab_cancel = True
+        self.set_status('Cancelling Lab after current round...')
 
     def _drain_lab_queue(self):
         try:
@@ -2365,6 +2482,7 @@ class PaperTradeCTkApp(ctk.CTk):
                     self.lab_running = False
                     self.lab_run_btn.configure(state='normal',
                                                text='Run Lab')
+                    self.lab_cancel_btn.configure(state='disabled')
                     self._update_strategy_buttons()
                     if payload['leaderboard']:
                         self.lab_rank_entry.configure(state='normal')
@@ -2378,6 +2496,7 @@ class PaperTradeCTkApp(ctk.CTk):
                     self.lab_running = False
                     self.lab_run_btn.configure(state='normal',
                                                text='Run Lab')
+                    self.lab_cancel_btn.configure(state='disabled')
                     self._update_strategy_buttons()
                     self.set_status(f'Strategy Lab error: {payload}',
                                     RED)

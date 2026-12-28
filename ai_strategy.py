@@ -1504,7 +1504,7 @@ MAX_CALLS_PER_ROUND = 5
 def run_lab(goal, coin, candles, backend='ollama', rounds=3,
             proposals_per_round=6, chat_fn=None, progress=None,
             interval='hourly', validate_coins=None, fetch_fn=None,
-            coin_map=None):
+            coin_map=None, cancel_check=None):
     """Run the propose -> backtest -> feedback loop.
 
     candles: full candle list at the chosen interval ('hourly'
@@ -1567,6 +1567,9 @@ def run_lab(goal, coin, candles, backend='ollama', rounds=3,
     seen_keys = set()  # canonical keys of strategies already tried
     round_records = []
     for round_no in range(1, rounds + 1):
+        if cancel_check and cancel_check():
+            progress('Lab cancelled.')
+            break
         report(f"Round {round_no}/{rounds}: asking "
                f"{BACKEND_LABELS.get(str(backend).lower(), backend)} "
                f"for {proposals_per_round} strategies...")
