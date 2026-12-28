@@ -3067,12 +3067,12 @@ class TestExportPython(unittest.TestCase):
         self.assertNotIn('import ai_strategy', code)
 
 
+@unittest.skipUnless(
+    __import__('importlib.util').util.find_spec('customtkinter'),
+    'customtkinter not installed')
 class TestGuiHelpers(unittest.TestCase):
     def test_badge_names(self):
-        try:
-            import paper_trade_ctk as gui
-        except (ImportError, SystemExit):
-            self.skipTest('customtkinter not installed')
+        import paper_trade_ctk as gui
         pf = {'orders': [{'status': 'pending'}],
               'alerts': [{'status': 'active'},
                          {'status': 'triggered'}]}
@@ -3081,11 +3081,8 @@ class TestGuiHelpers(unittest.TestCase):
         self.assertEqual(names['alerts'], 'Alerts (1)')
         self.assertTrue(names['lab'].startswith('Lab'))
 
-    def test_trade_preview_both_sides(self):
-        try:
-            import paper_trade_ctk as gui
-        except (ImportError, SystemExit):
-            self.skipTest('customtkinter not installed')
+    def test_trade_preview_side_aware(self):
+        import paper_trade_ctk as gui
         text, ok = gui.trade_preview(100, 'BTC', 50000, 10000, 500)
         self.assertTrue(ok)
         self.assertIn('Buy', text)
@@ -3110,11 +3107,28 @@ class TestHttpTimeouts(unittest.TestCase):
 
 
 class TestAllFetchTimeouts(unittest.TestCase):
-    def test_all_kraken_fetches_have_timeout(self):
-        import inspect
+    def test_all_kraken_fetches_pass_timeout(self):
+        from unittest import mock
         import paper_trade as pt
-        for fn in (pt.fetch_price, pt.fetch_prices,
-                   pt.fetch_tickers, pt.fetch_candles,
-                   pt.resolve_coin_pair):
-            src = inspect.getsource(fn)
-            self.assertIn('timeout=', src, fn.__name__)
+        ticker = {'error': [], 'result': {
+            'XXBTZUSD': {'c': ['50000', '1'], 'o': '49000'}}}
+        ohlc = {'error': [], 'result': {'XXBTZUSD': [
+            [1700000000, '1', '2', '0.5', '1.5', '1.2', '10', 5]]}}
+        cases = [
+            (lambda: pt.fetch_price('BTC'), ticker, 10),
+            (lambda: pt.fetch_prices(['BTC']), ticker, 10),
+            (lambda: pt.fetch_tickers(['BTC']), ticker, 10),
+            (lambda: pt.fetch_candles('BTC'), ohlc, 15),
+            (lambda: pt.resolve_coin_pair('BTC'), ticker, 10),
+        ]
+        for call, payload, expected in cases:
+            fake = mock.Mock()
+            fake.json.return_value = payload
+            with mock.patch.object(pt.requests, 'get',
+                                   return_value=fake) as get:
+                try:
+                    call()
+                except Exception:
+                    pass
+            self.assertEqual(
+                get.call_args.kwargs.get('timeout'), expected)
