@@ -19,7 +19,6 @@ set PAPER_TRADE_STRATEGIES to point elsewhere)
 file (handy for trying it on a copy first).
 """
 
-import json
 import os
 from datetime import datetime
 import queue
@@ -127,20 +126,25 @@ def badge_names(portfolio, lab_running=False):
     return names
 
 
-def trade_preview(dollars, coin, price, cash, held_value):
-    """Pure: (text, ok) preview showing both sides explicitly."""
+def trade_preview(dollars, coin, price, cash, held_value,
+                  side='buy'):
+    """Pure: (text, ok) side-aware preview."""
     if dollars <= 0:
         return 'Amount must be more than $0.', False
-    if dollars > cash and dollars > held_value:
-        return (f'Exceeds cash (${cash:,.2f}) and holdings '
-                f'(${held_value:,.2f}).'), False
+    if side == 'sell':
+        if dollars > held_value:
+            return (f'Exceeds available holdings '
+                    f'(${held_value:,.2f}).'), False
+        if not price:
+            return f"Fee \u2248 ${dollars * FEE_RATE:,.2f}", True
+        return (f'Sell {dollars/price:.8f} {coin} \u2192 '
+                f'${dollars*(1-FEE_RATE):,.2f} after fee'), True
+    if dollars > cash:
+        return f'Exceeds cash (${cash:,.2f} available).', False
     if not price:
         return f"Fee \u2248 ${dollars * FEE_RATE:,.2f}", True
-    buy_amt = dollars * (1 - FEE_RATE) / price
-    sell_amt = dollars / price
-    return (f'Buy \u2248 {buy_amt:.8f} {coin} \u00b7 '
-            f'Sell {sell_amt:.8f} {coin} \u2192 '
-            f'${dollars * (1 - FEE_RATE):,.2f} after fee'), True
+    return (f'Buy \u2248 {dollars*(1-FEE_RATE)/price:.8f} {coin} '
+            f'\u00b7 fee \u2248 ${dollars*FEE_RATE:,.2f}'), True
 
 
 class PaperTradeCTkApp(ctk.CTk):
@@ -188,7 +192,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self._donut_portfolio = None
 
         self._build_layout()
-        self.refresh()
+        self.refresh_now()
         self.after(REFRESH_MS, self.auto_refresh)
         self.start_stream()
         self.after(STREAM_DRAIN_MS, self.drain_stream)
@@ -1208,7 +1212,11 @@ class PaperTradeCTkApp(ctk.CTk):
 
     def set_status(self, text, color=MUTED):
         self.status_label.configure(text=text, text_color=color)
-        if color in (GREEN, RED) and hasattr(self, 'toast_label'):
+        toast_worthy = color == RED or any(
+            word in text for word in
+            ('Bought', 'Sold', 'Placed', 'Alert #', 'filled',
+             'triggered'))
+        if toast_worthy and hasattr(self, 'toast_label'):
             self.toast_label.configure(text=text, text_color=color)
             self.toast_label.place(relx=0.99, rely=0.92, anchor='se')
             self.toast_label.lift()
@@ -1226,10 +1234,20 @@ class PaperTradeCTkApp(ctk.CTk):
         portfolio = self.load()
         coin = self.coin_var.get()
         value = self.order_type.get()
+        if value.startswith('Alert'):
+            return
         if value in ('Limit Sell', 'Stop', 'Take', 'Trail %'):
             held = max(0.0, portfolio['holdings'].get(coin, 0)
                        - reserved_amount(portfolio, coin))
             price = self.prices.get(coin, 0)
+            if value != 'Trail %':
+                try:
+                    target = float(
+                        self.target_entry.get().strip().rstrip('%'))
+                    if target > 0:
+                        price = target
+                except ValueError:
+                    pass
             self.set_amount(f'{held * price:.2f}')
         else:
             self.set_amount(f"{portfolio['cash']:.2f}")
@@ -1238,6 +1256,11 @@ class PaperTradeCTkApp(ctk.CTk):
         """Live fill preview + inline validation under the panel."""
         coin = self.coin_var.get()
         price = self.prices.get(coin)
+        if self.order_type.get().startswith('Alert'):
+            self.amount_entry.configure(border_color=CARD_BORDER)
+            self.trade_preview_label.configure(
+                text='Alerts need no amount.', text_color=MUTED)
+            return
         text = self.amount_entry.get().strip()
         if not text:
             self.trade_preview_label.configure(text='', text_color=MUTED)
@@ -1252,20 +1275,19 @@ class PaperTradeCTkApp(ctk.CTk):
                 text_color=RED)
             return
         if dollars <= 0:
+            self.amount_entry.configure(border_color=RED)
             self.trade_preview_label.configure(
                 text='Amount must be more than $0.', text_color=RED)
-            return
-        if self.order_type.get().startswith('Alert'):
-            self.amount_entry.configure(border_color=CARD_BORDER)
-            self.trade_preview_label.configure(
-                text='Alerts need no amount.', text_color=MUTED)
             return
         portfolio = self.load()
         held = max(0.0, portfolio['holdings'].get(coin, 0)
                    - reserved_amount(portfolio, coin))
+        side = ('sell' if self.order_type.get() in
+                ('Limit Sell', 'Stop', 'Take', 'Trail %')
+                else 'buy')
         text, ok = trade_preview(
             dollars, coin, price, portfolio['cash'],
-            held * price if price else 0)
+            held * price if price else 0, side=side)
         self.amount_entry.configure(
             border_color=CARD_BORDER if ok else RED)
         self.trade_preview_label.configure(
@@ -1299,11 +1321,16 @@ class PaperTradeCTkApp(ctk.CTk):
         self.target_entry.configure(placeholder_text=placeholder)
         self.order_submit_btn.configure(text=f'Place {value}')
         self.trade_hint_label.configure(text=hint)
+        self._validate_target()
+        self._update_trade_preview()
 
     def _validate_target(self):
         text = self.target_entry.get().strip().rstrip('%')
         try:
-            ok = float(text) > 0
+            value = float(text)
+            ok = value > 0
+            if self.order_type.get() == 'Trail %' and value >= 100:
+                ok = False
         except ValueError:
             ok = False
         self.target_entry.configure(
@@ -1399,13 +1426,28 @@ class PaperTradeCTkApp(ctk.CTk):
             return
         self._refreshing = True
         coin_map = dict(self.coin_map)
+        if not hasattr(self, '_refresh_queue'):
+            self._refresh_queue = queue.Queue()
+            self.after(100, self._drain_refresh_queue)
         def work():
             try:
                 tickers = fetch_tickers(list(coin_map), coin_map)
-                self.after(0, lambda: self._apply_refresh(tickers))
+                self._refresh_queue.put(('ok', tickers))
             except Exception as e:
-                self.after(0, lambda e=e: self._apply_refresh_error(e))
+                self._refresh_queue.put(('error', e))
         threading.Thread(target=work, daemon=True).start()
+
+    def _drain_refresh_queue(self):
+        try:
+            while True:
+                kind, payload = self._refresh_queue.get_nowait()
+                if kind == 'ok':
+                    self._apply_refresh(payload)
+                else:
+                    self._apply_refresh_error(payload)
+        except queue.Empty:
+            pass
+        self.after(100, self._drain_refresh_queue)
 
     def _apply_refresh_error(self, e):
         self._refreshing = False
@@ -2516,6 +2558,7 @@ class PaperTradeCTkApp(ctk.CTk):
         multi = self.lab_multi_var.get()
         coin_map = dict(self.coin_map)
         self.lab_running = True
+        self._update_tab_badges(self.load())
         self.lab_result = None
         self.lab_lines = []
         self.lab_run_btn.configure(state='disabled', text='Running...')
@@ -2570,6 +2613,7 @@ class PaperTradeCTkApp(ctk.CTk):
                     self.lab_lines.extend(
                         ai_strategy.format_lab_result(payload))
                     self.lab_running = False
+                    self._update_tab_badges(self.load())
                     self.lab_run_btn.configure(state='normal',
                                                text='Run Lab')
                     self.lab_cancel_btn.configure(state='disabled')
@@ -2590,6 +2634,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 elif kind == 'error':
                     self.lab_lines.append(f'Error: {payload}')
                     self.lab_running = False
+                    self._update_tab_badges(self.load())
                     self.lab_run_btn.configure(state='normal',
                                                text='Run Lab')
                     self.lab_cancel_btn.configure(state='disabled')
@@ -3088,7 +3133,7 @@ class PaperTradeCTkApp(ctk.CTk):
             self.lab_lines = []
             self.lab_result = None
             self._refresh_saved_strategy_menu(portfolio)
-            self.refresh()
+            self.refresh_now()
             self.set_status(f'Portfolio reset to '
                             f'${STARTING_CASH:,.2f}. Coin list kept.',
                             GREEN)

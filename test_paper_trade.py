@@ -3083,6 +3083,8 @@ class TestGuiHelpers(unittest.TestCase):
         text, ok = gui.trade_preview(100, 'BTC', 50000, 10000, 500)
         self.assertTrue(ok)
         self.assertIn('Buy', text)
-        self.assertIn('Sell', text)
-        _text, ok = gui.trade_preview(99999, 'BTC', 50000, 100, 50)
-        self.assertFalse(ok)
+        _t, ok = gui.trade_preview(500, 'BTC', 50000, 100, 5000)
+        self.assertFalse(ok)  # buy limited by cash
+        _t, ok = gui.trade_preview(2000, 'BTC', 50000, 10000, 500,
+                                   side='sell')
+        self.assertFalse(ok)  # sell limited by holdings
