@@ -3069,7 +3069,10 @@ class TestExportPython(unittest.TestCase):
 
 class TestGuiHelpers(unittest.TestCase):
     def test_badge_names(self):
-        import paper_trade_ctk as gui
+        try:
+            import paper_trade_ctk as gui
+        except (ImportError, SystemExit):
+            self.skipTest('customtkinter not installed')
         pf = {'orders': [{'status': 'pending'}],
               'alerts': [{'status': 'active'},
                          {'status': 'triggered'}]}
@@ -3079,7 +3082,10 @@ class TestGuiHelpers(unittest.TestCase):
         self.assertTrue(names['lab'].startswith('Lab'))
 
     def test_trade_preview_both_sides(self):
-        import paper_trade_ctk as gui
+        try:
+            import paper_trade_ctk as gui
+        except (ImportError, SystemExit):
+            self.skipTest('customtkinter not installed')
         text, ok = gui.trade_preview(100, 'BTC', 50000, 10000, 500)
         self.assertTrue(ok)
         self.assertIn('Buy', text)
@@ -3101,3 +3107,14 @@ class TestHttpTimeouts(unittest.TestCase):
                                return_value=fake) as get:
             pt.fetch_tickers(['BTC'])
         self.assertEqual(get.call_args.kwargs.get('timeout'), 10)
+
+
+class TestAllFetchTimeouts(unittest.TestCase):
+    def test_all_kraken_fetches_have_timeout(self):
+        import inspect
+        import paper_trade as pt
+        for fn in (pt.fetch_price, pt.fetch_prices,
+                   pt.fetch_tickers, pt.fetch_candles,
+                   pt.resolve_coin_pair):
+            src = inspect.getsource(fn)
+            self.assertIn('timeout=', src, fn.__name__)
