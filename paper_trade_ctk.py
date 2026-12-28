@@ -1442,6 +1442,8 @@ class PaperTradeCTkApp(ctk.CTk):
         coin_map = dict(self.coin_map)
         if not hasattr(self, '_refresh_queue'):
             self._refresh_queue = queue.Queue()
+        if not getattr(self, '_refresh_poller', False):
+            self._refresh_poller = True
             self.after(100, self._drain_refresh_queue)
         def work():
             try:
@@ -1466,7 +1468,11 @@ class PaperTradeCTkApp(ctk.CTk):
         except queue.Empty:
             pass
         finally:
-            self.after(100, self._drain_refresh_queue)
+            if getattr(self, '_refreshing', False) or \
+                    getattr(self, '_refresh_pending', False):
+                self.after(100, self._drain_refresh_queue)
+            else:
+                self._refresh_poller = False
 
     def _apply_refresh_error(self, e):
         self._refreshing = False

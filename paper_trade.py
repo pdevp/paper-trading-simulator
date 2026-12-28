@@ -241,7 +241,7 @@ def resolve_coin_pair(pair):
     result entry, so its key is the reply key. Returns (key, price).
     """
     pair = pair.strip().upper()
-    response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pair}')
+    response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pair}', timeout=10)
     result = _kraken_result(response.json())
     if len(result) != 1:
         raise KrakenError(f"Kraken returned no ticker for pair '{pair}'.")
@@ -251,7 +251,7 @@ def resolve_coin_pair(pair):
 
 def fetch_price(coin='BTC', coin_map=None):
     pair, key = (coin_map or DEFAULT_COINS)[coin]
-    response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pair}')
+    response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pair}', timeout=10)
     result = _kraken_result(response.json())
     return float(result[key]['c'][0])
 
@@ -260,7 +260,7 @@ def fetch_prices(symbols, coin_map=None):
     """Fetch prices for several coins in one Kraken request."""
     coin_map = coin_map or DEFAULT_COINS
     pairs = ','.join(coin_map[coin][0] for coin in symbols)
-    response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pairs}')
+    response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pairs}', timeout=10)
     result = _kraken_result(response.json())
     return {coin: float(result[coin_map[coin][1]]['c'][0]) for coin in symbols}
 
@@ -269,7 +269,7 @@ def fetch_tickers(symbols, coin_map=None):
     """Prices plus 24h change (vs today's opening price) for several coins."""
     coin_map = coin_map or DEFAULT_COINS
     pairs = ','.join(coin_map[coin][0] for coin in symbols)
-    response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pairs}')
+    response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pairs}', timeout=10)
     result = _kraken_result(response.json())
     tickers = {}
     for coin in symbols:
@@ -313,7 +313,7 @@ def fetch_candles(coin, interval=60, coin_map=None):
     """
     pair, key = (coin_map or DEFAULT_COINS)[coin]
     response = requests.get(
-        f'https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval}')
+        f'https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval}', timeout=15)
     candles = _kraken_result(response.json())[key]
     return [{'time': int(c[0]), 'open': float(c[1]),
              'high': float(c[2]), 'low': float(c[3]),
