@@ -543,3 +543,6 @@ backup recovery, live-stream message parsing, and old portfolio files. They pass
 or mock Kraken's replies, so they need no network and never touch your
 real `portfolio.json` or `strategies.json` (strategy storage is
 pointed at a temp file via `PAPER_TRADE_STRATEGIES`).
+
+
+The CustomTkinter GUI (`paper_trade_ctk.py`) is the primary GUI. The Tkinter GUI (`paper_trade_gui.py`) is a no-dependency fallback and may lag new features.

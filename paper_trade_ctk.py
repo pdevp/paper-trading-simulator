@@ -25,8 +25,7 @@ from datetime import datetime
 import queue
 import sys
 import threading
-import json as _json
-import os as _os
+import json
 import time
 import tkinter as tk
 from tkinter import messagebox
@@ -362,6 +361,8 @@ class PaperTradeCTkApp(ctk.CTk):
             self, text='', fg_color=CARD, corner_radius=8,
             font=ctk.CTkFont(size=12, weight='bold'),
             padx=12, pady=8, wraplength=420)
+        self.toast_label.bind(
+            '<Button-1>', lambda _e: self.toast_label.place_forget())
         self._last_update = None
         self.after(1000, self._tick_live_age)
         self.bind_all('<Control-r>', lambda _e: self.refresh_now())
@@ -504,8 +505,8 @@ class PaperTradeCTkApp(ctk.CTk):
                                       sticky='w', pady=(GAP, 6))
         self.order_type = ctk.CTkSegmentedButton(
             inner,
-            values=['Limit Buy', 'Limit Sell', 'Stop Loss',
-                    'Take Profit', 'Trail %', 'Alert ▲',
+            values=['Limit Buy', 'Limit Sell', 'Stop',
+                    'Take', 'Trail %', 'Alert ▲',
                     'Alert ▼'],
             command=self._order_type_changed,
             font=ctk.CTkFont(size=11), height=28,
@@ -1180,7 +1181,7 @@ class PaperTradeCTkApp(ctk.CTk):
             if getattr(self, '_toast_job', None):
                 self.after_cancel(self._toast_job)
             self._toast_job = self.after(
-                6000, lambda: self.toast_label.place_forget())
+                4000, lambda: self.toast_label.place_forget())
 
     def set_amount(self, dollars):
         self.amount_entry.delete(0, 'end')
@@ -1198,11 +1199,12 @@ class PaperTradeCTkApp(ctk.CTk):
         text = self.amount_entry.get().strip()
         if not text:
             self.trade_preview_label.configure(text='', text_color=MUTED)
-            self.amount_entry.configure(border_color=ACCENT)
+            self.amount_entry.configure(border_color='#3a4157')
             return
         try:
             dollars = float(text)
         except ValueError:
+            self.amount_entry.configure(border_color=RED)
             self.trade_preview_label.configure(
                 text='Enter a dollar amount, e.g. 100',
                 text_color=RED)
@@ -1212,6 +1214,13 @@ class PaperTradeCTkApp(ctk.CTk):
                 text='Amount must be more than $0.', text_color=RED)
             return
         portfolio = self.load()
+        held = portfolio['holdings'].get(coin, 0)
+        if price and held * price >= dollars and dollars > portfolio['cash']:
+            self.trade_preview_label.configure(
+                text=f"Sell \u2248 {dollars/price:.8f} {coin} "
+                     f"\u2192 ${dollars*(1-FEE_RATE):,.2f} after fee",
+                text_color=MUTED)
+            return
         if dollars > portfolio['cash']:
             self.trade_preview_label.configure(
                 text=f"Exceeds cash (${portfolio['cash']:,.2f} "
@@ -1238,9 +1247,9 @@ class PaperTradeCTkApp(ctk.CTk):
             'Limit Sell': ('Target price $', 'Price',
                            'Sells when price rises to target; '
                            'coin reserved up front.'),
-            'Stop Loss': ('Stop price $', 'Price',
+            'Stop': ('Stop price $', 'Price',
                           'Sells if price falls to the stop.'),
-            'Take Profit': ('Target price $', 'Price',
+            'Take': ('Target price $', 'Price',
                             'Sells if price rises to target.'),
             'Trail %': ('Trail drop %', '% drop',
                         'Sells after a fall of this % from the '
@@ -1253,6 +1262,7 @@ class PaperTradeCTkApp(ctk.CTk):
                               'to target. No amount needed.'),
         }
         label, placeholder, hint = hints.get(value, hints['Limit Buy'])
+        self.target_entry.delete(0, 'end')
         self.target_label.configure(text=label)
         self.target_entry.configure(placeholder_text=placeholder)
         self.order_submit_btn.configure(text=f'Place {value}')
@@ -1264,9 +1274,9 @@ class PaperTradeCTkApp(ctk.CTk):
             self.limit_order('buy')
         elif value == 'Limit Sell':
             self.limit_order('sell')
-        elif value == 'Stop Loss':
+        elif value == 'Stop':
             self.protective_order('stop_loss')
-        elif value == 'Take Profit':
+        elif value == 'Take':
             self.protective_order('take_profit')
         elif value == 'Trail %':
             self.protective_order('trailing_stop')
@@ -1284,18 +1294,13 @@ class PaperTradeCTkApp(ctk.CTk):
             self.live_label.configure(
                 text=f'{state} \u00b7 updated {age}s ago')
         self.after(1000, self._tick_live_age)
-        self.bind_all('<Control-r>', lambda _e: self.refresh_now())
-        self.bind_all('<Control-f>',
-                      lambda _e: self.amount_entry.focus_set())
-        self.protocol('WM_DELETE_WINDOW', self._on_close)
-        self.after(300, self._restore_gui_state)
 
     def _update_tab_badges(self, portfolio):
         try:
             orders = len([o for o in portfolio.get('orders', [])
                           if o.get('status') == 'pending'])
             alerts = len([a for a in portfolio.get('alerts', [])
-                          if not a.get('triggered')])
+                          if a.get('status') == 'active'])
             names = dict(TAB_NAMES)
             if orders:
                 names['orders'] = f'Orders ({orders})'
@@ -1305,33 +1310,43 @@ class PaperTradeCTkApp(ctk.CTk):
                 names['lab'] = 'Lab \u25cf'
             if names == getattr(self, '_tab_names_live', None):
                 return
-            seg = self.tabs._segmented_button
-            current = self.tabs.get()
-            seg.configure(values=list(names.values()))
-            # keep selection by view
-            self.tabs.set(names.get(self.view, current))
+            old = getattr(self, '_tab_names_live', TAB_NAMES)
+            for view, new_name in names.items():
+                if old.get(view) != new_name:
+                    self.tabs.rename(old[view], new_name)
             self._tab_names_live = names
         except Exception:
             pass
+
+    def _gui_state_path(self):
+        portfolio = os.environ.get('PAPER_TRADE_PORTFOLIO',
+                                   'portfolio.json')
+        return os.path.join(os.path.dirname(
+            os.path.abspath(portfolio)), 'gui_state.json')
 
     def _save_gui_state(self):
         try:
             state = {'coin': self.coin_var.get(), 'view': self.view,
                      'chart_range': self.chart_range,
                      'chart_style': self.chart_style}
-            with open('gui_state.json', 'w') as f:
-                _json.dump(state, f)
+            with open(self._gui_state_path(), 'w') as f:
+                json.dump(state, f)
         except Exception:
             pass
 
     def _restore_gui_state(self):
         try:
-            with open('gui_state.json') as f:
-                state = _json.load(f)
+            with open(self._gui_state_path()) as f:
+                state = json.load(f)
             if state.get('coin') in self.coin_map:
                 self.select_coin(state['coin'])
             if state.get('chart_range') in CHART_RANGES:
                 self.chart_range = state['chart_range']
+                self.range_switch.set(self.chart_range)
+            if state.get('chart_style') in ('candles', 'line'):
+                self.chart_style = state['chart_style']
+                self.style_switch.set(self.chart_style.capitalize())
+            self.draw_chart()
             if state.get('view') in TAB_NAMES:
                 self.set_view(state['view'])
         except Exception:
@@ -1342,7 +1357,15 @@ class PaperTradeCTkApp(ctk.CTk):
         self.destroy()
 
     def refresh_now(self):
-        threading.Thread(target=self.refresh, daemon=True).start()
+        if getattr(self, '_refreshing', False):
+            return
+        self._refreshing = True
+        def work():
+            try:
+                self.refresh()
+            finally:
+                self._refreshing = False
+        threading.Thread(target=work, daemon=True).start()
 
     def _tab_changed(self):
         name = self.tabs.get()
@@ -1787,11 +1810,11 @@ class PaperTradeCTkApp(ctk.CTk):
                 if self.builder_coin.get() not in self.coin_map:
                     self.builder_coin.set(
                         default_coin(self.coin_map))
-            self._last_update = time.time()
             self.tickers = fetch_tickers(list(self.coin_map),
                                          self.coin_map)
             self.prices = {coin: t['price']
                            for coin, t in self.tickers.items()}
+            self._last_update = time.time()
             # The GUI is the engine: every refresh checks limit
             # orders and price alerts against the fresh prices.
             peaks_before = trailing_order_state(portfolio)
@@ -2490,9 +2513,15 @@ class PaperTradeCTkApp(ctk.CTk):
                         self.lab_rank_entry.configure(state='normal')
                         self.lab_rank_var.set('1')
                         self.lab_save_btn.configure(state='normal')
-                    self.set_status(
-                        'Strategy Lab finished. Pick a rank and '
-                        'save it, or run another round.', GREEN)
+                    if getattr(self, '_lab_cancel', False):
+                        self.set_status(
+                            'Strategy Lab cancelled — partial '
+                            'leaderboard kept.', RED)
+                    else:
+                        self.set_status(
+                            'Strategy Lab finished. Pick a rank '
+                            'and save it, or run another round.',
+                            GREEN)
                 elif kind == 'error':
                     self.lab_lines.append(f'Error: {payload}')
                     self.lab_running = False
