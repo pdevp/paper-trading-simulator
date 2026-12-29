@@ -2107,9 +2107,12 @@ class PaperTradeCTkApp(ctk.CTk):
         pad_x, pad_top, pad_bottom = 8, 18, 18
         plot_w = width - 2 * pad_x
         plot_h = height - pad_top - pad_bottom
+        # Reserve the bottom strip for volume so bars never
+        # overlap candles (visible at 10m/30m with few candles).
+        price_h = plot_h * 0.82 if self.show_volume else plot_h
 
         def y_of(price):
-            return pad_top + (high - price) / span * plot_h
+            return pad_top + (high - price) / span * price_h
 
         def x_of(i):
             if self.chart_style == 'candles':
