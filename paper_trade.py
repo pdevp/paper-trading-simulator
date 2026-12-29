@@ -294,6 +294,8 @@ def format_price(price):
 # Finer candles for short ranges so the line actually moves intraday;
 # hourly for the week/month views. Kraken serves at most 720 candles.
 CHART_RANGES = {
+    '10m': (1, 10),    # 1-minute candles, last 10 minutes
+    '30m': (1, 30),    # 1-minute candles, last 30 minutes
     '1H': (1, 60),     # 1-minute candles, last hour
     '6H': (5, 72),     # 5-minute candles, last 6 hours
     '24H': (15, 96),   # 15-minute candles, last day
