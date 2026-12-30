@@ -970,7 +970,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self.builder_name.insert(0, 'My Strategy')
         self.builder_name.pack(side='left', padx=(0, GAP_SM))
         self._label(top, 'Coin').pack(side='left', padx=(0, 6))
-        self.builder_coin = self._menu(top, ['BTC'], width=76)
+        self.builder_coin = self._menu(top, list(self.coin_map), width=76)
         self.builder_coin.pack(side='left', padx=(0, GAP_SM))
         self._label(top, 'Candles').pack(side='left', padx=(0, 6))
         self.builder_interval = self._menu(
@@ -1191,7 +1191,7 @@ class PaperTradeCTkApp(ctk.CTk):
                     coin_map=coin_map)
                 result = ai_strategy.backtest_saved_strategy(
                     record, candles, coin=coin, now=time.time())
-                text = ai_strategy.format_saved_backtest(result)
+                text = '\n'.join(ai_strategy.format_saved_backtest(result))
             except Exception as e:
                 text = f'Backtest failed: {e}'
             self.after(0, lambda: self._builder_backtest_done(text))
@@ -2054,7 +2054,9 @@ class PaperTradeCTkApp(ctk.CTk):
         self.chart_range = label
         # 720 candles would merge into a solid band; default that
         # range to the line, the rest to candles. Toggle overrides.
-        self.chart_style = 'line' if label == '30D' else 'candles'
+        self.chart_style = ('line' if label in
+                            ('30D', '6M', '1Y', '5Y', '10Y')
+                            else 'candles')
         self.style_switch.configure(
             text=self.chart_style.capitalize())
         self.draw_chart()
@@ -2386,6 +2388,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 self.set_status('Buy cancelled.')
                 return
             self.prices[coin] = price
+            portfolio = self.load()
             try:
                 amount, fee = apply_buy(portfolio, coin, dollars, price)
             except ValueError as e:
@@ -2425,6 +2428,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 self.set_status('Sell cancelled.')
                 return
             self.prices[coin] = price
+            portfolio = self.load()
             try:
                 amount, fee = apply_sell(portfolio, coin, dollars, price)
             except ValueError as e:
@@ -3200,6 +3204,8 @@ class PaperTradeCTkApp(ctk.CTk):
     # ---------- coin management ----------
 
     def rebuild_coin_menu(self):
+        if hasattr(self, 'builder_coin'):
+            self.builder_coin.configure(values=list(self.coin_map))
         """Refresh the coin dropdown after the coin list changes."""
         self.coin_map = get_coins(self.load())
         self.coin_menu.configure(values=list(self.coin_map))

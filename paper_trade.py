@@ -287,7 +287,7 @@ def format_price(price):
         return f"${price:,.2f}"
     if price >= 0.01:
         return f"${price:,.4f}"
-    return f"${price:,.8f}".rstrip('0')
+    return f"${price:,.8f}".rstrip('0').rstrip('.') or "$0"
 
 
 # Chart ranges: label -> (candle interval in minutes, points shown).
@@ -586,7 +586,7 @@ def place_limit_order(portfolio, kind, coin, dollars, limit_price):
             raise ValueError(
                 f"Not enough {coin}. At the limit price you need "
                 f"{needed:.8f} {coin} but hold {held:.8f}.")
-        portfolio['holdings'][coin] = held - needed
+        portfolio['holdings'][coin] = max(0.0, held - needed)
         order['reserved_amount'] = needed
     portfolio['next_order_id'] += 1
     portfolio['orders'].append(order)
@@ -652,7 +652,7 @@ def place_protective_order(portfolio, kind, coin, dollars, trigger,
             raise ValueError(
                 f"Not enough {coin}. This order needs {needed:.8f} {coin} "
                 f"set aside but you hold {held:.8f}.")
-        portfolio['holdings'][coin] = held - needed
+        portfolio['holdings'][coin] = max(0.0, held - needed)
         order['reserved_amount'] = needed
     portfolio['next_order_id'] += 1
     portfolio['orders'].append(order)
@@ -739,7 +739,7 @@ def process_orders(portfolio, prices):
                         f"Trailing stop #{order['id']} cancelled: not "
                         f"enough {coin} to reserve ({held:.8f} held).")
                     continue
-                portfolio['holdings'][coin] = held - needed
+                portfolio['holdings'][coin] = max(0.0, held - needed)
                 order['reserved_amount'] = needed
                 order['peak_price'] = price
                 continue
@@ -2534,8 +2534,10 @@ def strategies_command(portfolio, args):
     print("Delete with: python paper_trade.py strategies delete <number>")
 
 def main():
+    existed = os.path.exists(os.environ.get('PAPER_TRADE_PORTFOLIO', 'portfolio.json'))
     portfolio = load_portfolio()
-    save_portfolio(portfolio)
+    if not existed:
+        save_portfolio(portfolio)
 
     command = sys.argv[1] if len(sys.argv) > 1 else None
     args = sys.argv[2:]
