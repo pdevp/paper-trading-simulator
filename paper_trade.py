@@ -96,8 +96,8 @@ def normalize_portfolio(portfolio):
 
 
 def portfolio_path(path=None):
-    return path or os.environ.get('PAPER_TRADE_PORTFOLIO',
-                                  'portfolio.json')
+    return path or os.environ.get('PAPER_TRADE_PORTFOLIO') \
+        or 'portfolio.json'
 
 
 def load_portfolio(path=None):
@@ -142,15 +142,14 @@ def _atomic_write_json(data, path):
 def strategies_path(portfolio_path=None):
     """Where saved strategy definitions live: strategies.json beside
     the portfolio file, or $PAPER_TRADE_STRATEGIES when set (tests).
-    Unlike portfolio.json it is meant to be committed to git — it
-    holds rules, not account state."""
+    Private: gitignored, never commit it."""
     override = os.environ.get('PAPER_TRADE_STRATEGIES')
     if override:
         return override
-    if portfolio_path:
-        folder = os.path.dirname(portfolio_path)
-        if folder:
-            return os.path.join(folder, 'strategies.json')
+    folder = os.path.dirname(portfolio_path
+                            or globals()['portfolio_path']())
+    if folder:
+        return os.path.join(folder, 'strategies.json')
     return 'strategies.json'
 
 
