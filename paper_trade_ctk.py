@@ -562,7 +562,8 @@ class PaperTradeCTkApp(ctk.CTk):
                                         placeholder='Price')
         self.target_entry.pack(side='left', padx=(0, GAP_SM))
         self.target_entry.bind('<Return>',
-                               lambda _e: self._submit_order())
+                               lambda _e: self._validate_target()
+                               and self._submit_order())
         self.order_submit_btn = self._button(
             target_row, 'Place Limit Buy', self._submit_order,
             accent=True, width=150)
@@ -2236,6 +2237,10 @@ class PaperTradeCTkApp(ctk.CTk):
             if _o.get('coin') != coin or _o.get('status') != 'pending':
                 continue
             _lvl = _o.get('limit_price') or _o.get('trigger_price')
+            if _lvl is None and _o.get('kind') == 'trailing_stop' \
+                    and _o.get('peak_price'):
+                _lvl = _o['peak_price'] * (
+                    1 - _o.get('trail_percent', 0) / 100)
             if _lvl and low <= _lvl <= high:
                 _y = y_of(_lvl)
                 canvas.create_line(pad_x, _y, width - pad_x, _y,
@@ -2243,12 +2248,14 @@ class PaperTradeCTkApp(ctk.CTk):
                 canvas.create_text(
                     width - pad_x, _y - 8, anchor='e', fill='#f59e0b',
                     font=('Segoe UI', 8),
-                    text=f"#{_o.get('id')} {_o.get('type', '')} "
+                    text=f"#{_o.get('id')} "
+                         f"{_o.get('kind', 'limit')} "
+                         f"{_o.get('type', '')} "
                          f"{format_price(_lvl)}")
         for _a in _pf.get('alerts', []):
-            if _a.get('coin') != coin or _a.get('triggered'):
+            if _a.get('coin') != coin or _a.get('status') != 'active':
                 continue
-            _lvl = _a.get('price')
+            _lvl = _a.get('target_price')
             if _lvl and low <= _lvl <= high:
                 _y = y_of(_lvl)
                 canvas.create_line(pad_x, _y, width - pad_x, _y,
@@ -2284,9 +2291,10 @@ class PaperTradeCTkApp(ctk.CTk):
         x = x_of(index)
         canvas.create_line(x, view['pad_top'], x, view['bottom'],
                            fill=MUTED, dash=(3, 3), tags='crosshair')
-        canvas.create_line(view.get('pad_x', 8), event.y,
+        _cy = min(max(event.y, view['pad_top']), view['bottom'])
+        canvas.create_line(view.get('pad_x', 8), _cy,
                            canvas.winfo_width() - view.get('pad_x', 8),
-                           event.y, fill=MUTED, dash=(2, 4),
+                           _cy, fill=MUTED, dash=(2, 4),
                            tags='crosshair')
         volume = candle.get('volume', 0.0)
         vol_text = (f'{volume:,.0f}' if volume >= 1
