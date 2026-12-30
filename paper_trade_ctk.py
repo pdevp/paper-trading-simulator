@@ -1993,6 +1993,9 @@ class PaperTradeCTkApp(ctk.CTk):
             except Exception:
                 pass
             self.ws_queue.put(('live', False))
+            if set(symbols) != {ws_symbol(c) for c in self.coin_map}:
+                backoff = 2
+                continue  # coin list changed: reconnect now
             time.sleep(backoff)
             backoff = min(backoff * 2, 30)
 
@@ -3116,6 +3119,13 @@ class PaperTradeCTkApp(ctk.CTk):
             return
         try:
             portfolio = self.load()
+            held = {c for c, a in portfolio['holdings'].items()
+                    if a > 0}
+            if held - set(self.prices):
+                self.set_status(
+                    'Prices still loading — wait for the first '
+                    'refresh, then export.', RED)
+                return
             try:
                 history_rows = export_history_csv(portfolio)
                 report_rows = export_report_csv(portfolio, self.prices)

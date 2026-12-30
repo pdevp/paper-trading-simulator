@@ -3065,6 +3065,14 @@ class TestExportPython(unittest.TestCase):
                       'position_pct': 100}}
         code = ai.strategy_to_python(record)
         compile(code, 'vwap_breakout.py', 'exec')
+        ns = {}
+        exec(code.split('if __name__')[0], ns)
+        candles = [{'time': i * 604800, 'open': 100 + i,
+                    'high': 101 + i, 'low': 99 + i,
+                    'close': 100 + i, 'volume': 1.0}
+                   for i in range(60)]
+        result = ns['backtest_strategy'](candles, record['strategy'])
+        self.assertIn('return_pct', result)
         self.assertIn("'compare_window': 20", code)
         self.assertIn("MINUTES = 10080", code)
         self.assertNotIn('import ai_strategy', code)

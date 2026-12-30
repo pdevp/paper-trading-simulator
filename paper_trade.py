@@ -477,7 +477,7 @@ def record_trade(portfolio, kind, coin, dollars, amount, price, fee=0.0,
         'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
         'type': kind,
         'coin': coin,
-        'dollars': round(dollars, 2),
+        'dollars': dollars,
         'amount': amount,
         'price': price,
         'fee': round(fee, 4),
@@ -569,13 +569,14 @@ def place_limit_order(portfolio, kind, coin, dollars, limit_price):
         raise ValueError("Limit order amount must be more than $0.")
     if limit_price <= 0:
         raise ValueError("Limit price must be more than $0.")
+    dollars = round(dollars, 2)
     order = {
         'id': portfolio['next_order_id'],
         'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
         'kind': 'limit',
         'type': kind,
         'coin': coin,
-        'dollars': round(dollars, 2),
+        'dollars': dollars,
         'limit_price': limit_price,
         'reserved_amount': 0.0,
         'status': 'pending',
@@ -639,7 +640,7 @@ def place_protective_order(portfolio, kind, coin, dollars, trigger,
         'kind': kind,
         'type': 'sell',
         'coin': coin,
-        'dollars': round(dollars, 2),
+        'dollars': dollars,
         'reserved_amount': 0.0,
         'status': 'pending',
     }
@@ -1130,6 +1131,9 @@ def record_value_snapshot(portfolio, prices, now=None,
     at one per 5 minutes covers about a week of GUI uptime.
     """
     normalize_portfolio(portfolio)
+    held = {c for c, a in portfolio['holdings'].items() if a > 0}
+    if held - set(prices):
+        return None  # missing price would log a false crash dip
     now = now or datetime.now()
     history = portfolio['value_history']
     if history:
@@ -1208,7 +1212,7 @@ def export_history_csv(portfolio, path='history.csv'):
                              f"{trade.get('dollars', 0):.2f}",
                              f"{trade.get('amount', trade.get('btc', 0)):.8f}",
                              f"{trade.get('price', 0):.8f}",
-                             f"{trade.get('fee', 0):.2f}",
+                             f"{trade.get('fee', 0):.4f}",
                              trade.get('source', 'market')])
     return len(rows)
 
