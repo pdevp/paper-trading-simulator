@@ -629,21 +629,14 @@ class PaperTradeCTkApp(ctk.CTk):
         self.chart_title = self._label(controls, 'Price chart', size=15,
                                        bold=True)
         self.chart_title.pack(side='left')
-        self.range_switch = ctk.CTkSegmentedButton(
-            controls, values=list(CHART_RANGES),
-            command=self.set_range, selected_color=ACCENT,
-            selected_hover_color=ACCENT_HOVER,
-            unselected_color=BTN, unselected_hover_color=BTN_HOVER,
-            height=CONTROL_H, corner_radius=8)
+        self.range_switch = self._menu(
+            controls, list(CHART_RANGES), command=self.set_range,
+            width=76)
         self.range_switch.set(self.chart_range)
         self.range_switch.pack(side='right', padx=(GAP_SM, 0))
-        self.style_switch = ctk.CTkSegmentedButton(
-            controls, values=['Candles', 'Line'],
-            command=lambda s: self.set_style(s.lower()),
-            selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
-            unselected_color=BTN, unselected_hover_color=BTN_HOVER,
-            height=CONTROL_H, corner_radius=8)
-        self.style_switch.set('Candles')
+        self.style_switch = self._button(
+            controls, 'Candles', self._toggle_style, accent=True,
+            width=76)
         self.style_switch.pack(side='right')
         indicator_row = ctk.CTkFrame(chart_card, fg_color='transparent')
         indicator_row.grid(row=2, column=0, sticky='ew', padx=CARD_PAD,
@@ -1425,7 +1418,8 @@ class PaperTradeCTkApp(ctk.CTk):
                 self.range_switch.set(self.chart_range)
             if state.get('chart_style') in ('candles', 'line'):
                 self.chart_style = state['chart_style']
-                self.style_switch.set(self.chart_style.capitalize())
+                self.style_switch.configure(
+                    text=self.chart_style.capitalize())
             self.draw_chart()
             if state.get('view') in TAB_NAMES:
                 self.set_view(state['view'])
@@ -2061,11 +2055,18 @@ class PaperTradeCTkApp(ctk.CTk):
         # 720 candles would merge into a solid band; default that
         # range to the line, the rest to candles. Toggle overrides.
         self.chart_style = 'line' if label == '30D' else 'candles'
-        self.style_switch.set(self.chart_style.capitalize())
+        self.style_switch.configure(
+            text=self.chart_style.capitalize())
         self.draw_chart()
+
+    def _toggle_style(self):
+        self.set_style(
+            'line' if self.chart_style == 'candles' else 'candles')
 
     def set_style(self, style):
         self.chart_style = style
+        self.style_switch.configure(
+            text=self.chart_style.capitalize())
         self.draw_chart()
 
     def _indicators_changed(self):
