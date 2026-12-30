@@ -95,7 +95,13 @@ def normalize_portfolio(portfolio):
     return portfolio
 
 
-def load_portfolio(path='portfolio.json'):
+def portfolio_path(path=None):
+    return path or os.environ.get('PAPER_TRADE_PORTFOLIO',
+                                  'portfolio.json')
+
+
+def load_portfolio(path=None):
+    path = portfolio_path(path)
     try:
         with open(path, 'r') as f:
             return normalize_portfolio(json.load(f))
@@ -207,7 +213,8 @@ def save_strategies(saved, portfolio_path=None, path=None):
                        path or strategies_path(portfolio_path))
 
 
-def save_portfolio(portfolio, path='portfolio.json'):
+def save_portfolio(portfolio, path=None):
+    path = portfolio_path(path)
     # Strategy definitions moved to strategies.json: migrate a legacy
     # list first if that file does not exist yet (so no save path —
     # CLI startup, GUI tick — can lose them), then drop the key.
