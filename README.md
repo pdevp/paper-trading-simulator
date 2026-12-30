@@ -546,3 +546,6 @@ pointed at a temp file via `PAPER_TRADE_STRATEGIES`).
 
 
 The CustomTkinter GUI (`paper_trade_ctk.py`) is the primary GUI. The Tkinter GUI (`paper_trade_gui.py`) is a no-dependency fallback and may lag new features.
+
+
+Export a saved strategy as a standalone Python script (private, never trades): `python paper_trade.py strategies export-python N`

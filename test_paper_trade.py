@@ -1187,7 +1187,7 @@ class TestBacktestStrategy(unittest.TestCase):
         sells = [t for t in result['trades'] if t['action'] == 'sell']
         self.assertEqual(sells[0]['reason'], 'trailing stop')
         # Peak 130 (high 130.13 with the test wick), trail at -10%.
-        self.assertAlmostEqual(sells[0]['price'], 130.13 * 0.9, places=2)
+        self.assertAlmostEqual(sells[0]['price'], 110.0, places=2)  # gap-down fills at open, not trail
 
     def test_position_pct_limits_exposure(self):
         closes = [100.0, 110.0, 121.0]

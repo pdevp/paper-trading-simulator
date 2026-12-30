@@ -796,11 +796,11 @@ def backtest_strategy(candles, strategy, starting_cash=STARTING_CASH,
             # Conservative order when a candle spans both sides: the
             # stop is assumed to fill before the take-profit.
             if stop is not None and candle['low'] <= stop:
-                sell(stop, i, 'stop-loss')
+                sell(min(candle['open'], stop), i, 'stop-loss')
             elif trail is not None and candle['low'] <= trail:
-                sell(trail, i, 'trailing stop')
+                sell(min(candle['open'], trail), i, 'trailing stop')
             elif take is not None and candle['high'] >= take:
-                sell(take, i, 'take-profit')
+                sell(max(candle['open'], take), i, 'take-profit')
             elif exit_ok and any(series[i] for series in exit_ok):
                 sell(candle['close'], i, 'exit rule')
             sold_this_candle = coin == 0
@@ -2316,7 +2316,11 @@ def strategy_to_python(record, coin_map=None):
         '    response = requests.get(',
         '        "https://api.kraken.com/0/public/OHLC"',
         '        f"?pair={PAIR}&interval={MINUTES}", timeout=30)',
-        '    rows = response.json()["result"][KEY]',
+        '    response.raise_for_status()',
+        '    data = response.json()',
+        '    if data.get("error"):',
+        '        raise SystemExit("Kraken error: " + str(data["error"]))',
+        '    rows = data["result"][KEY]',
         '    candles = [{"time": int(c[0]), "open": float(c[1]),',
         '                "high": float(c[2]), "low": float(c[3]),',
         '                "close": float(c[4]),',

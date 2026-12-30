@@ -1492,7 +1492,6 @@ class PaperTradeCTkApp(ctk.CTk):
         self.tickers = tickers
         self.prices = {c: t['price'] for c, t in tickers.items()}
         self._last_update = time.time()
-        self.chart_cache.clear()
         portfolio = self.load()
         peaks = trailing_order_state(portfolio)
         events = process_orders_and_alerts(portfolio, self.prices)
