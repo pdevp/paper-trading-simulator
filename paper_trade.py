@@ -522,7 +522,7 @@ def apply_sell(portfolio, coin, dollars, price, reserved_amount=0.0,
         raise ValueError(f"Not enough {coin}. You have ${available:,.2f} worth.")
     fee = dollars * FEE_RATE
     portfolio['cash'] += dollars - fee
-    portfolio['holdings'][coin] = held + reserved_amount - amount
+    portfolio['holdings'][coin] = max(0.0, held + reserved_amount - amount)
     record_trade(portfolio, 'sell', coin, dollars, amount, price, fee, source)
     return amount, fee
 
@@ -2534,10 +2534,11 @@ def strategies_command(portfolio, args):
     print("Delete with: python paper_trade.py strategies delete <number>")
 
 def main():
-    existed = os.path.exists(os.environ.get('PAPER_TRADE_PORTFOLIO', 'portfolio.json'))
-    portfolio = load_portfolio()
+    path = os.environ.get('PAPER_TRADE_PORTFOLIO', 'portfolio.json')
+    existed = os.path.exists(path)
+    portfolio = load_portfolio(path)
     if not existed:
-        save_portfolio(portfolio)
+        save_portfolio(portfolio, path)
 
     command = sys.argv[1] if len(sys.argv) > 1 else None
     args = sys.argv[2:]

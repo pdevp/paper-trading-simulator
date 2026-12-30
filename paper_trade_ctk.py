@@ -2088,6 +2088,9 @@ class PaperTradeCTkApp(ctk.CTk):
             return
         interval, count = CHART_RANGES[self.chart_range]
         key = (coin, interval)
+        cached = self.chart_cache.get(key)
+        if cached and cached[-1]['time'] + interval * 60 < time.time():
+            del self.chart_cache[key]  # last candle closed; refetch
         if key not in self.chart_cache:
             try:
                 self.chart_cache[key] = fetch_candles(
@@ -3064,6 +3067,11 @@ class PaperTradeCTkApp(ctk.CTk):
             f'Proposed paper trade: {proposal}\n\n'
             f'Approve this paper trade?',
             parent=self)
+        # Reload: background fills/snapshots during the dialog must
+        # not be overwritten by the pre-dialog snapshot.
+        portfolio = self.load()
+        run = ai_strategy.activate_strategy(portfolio, record, coin,
+                                            price)
         if not approved:
             self.save(portfolio)
             self.lab_lines.append(
@@ -3203,14 +3211,16 @@ class PaperTradeCTkApp(ctk.CTk):
     # ---------- coin management ----------
 
     def rebuild_coin_menu(self):
-        if hasattr(self, 'builder_coin'):
-            self.builder_coin.configure(values=list(self.coin_map))
         """Refresh the coin dropdown after the coin list changes."""
         self.coin_map = get_coins(self.load())
         self.coin_menu.configure(values=list(self.coin_map))
         if self.coin_var.get() not in self.coin_map:
             self.coin_var.set(default_coin(self.coin_map))
         self.coin_menu.set(self.coin_var.get())
+        if hasattr(self, 'builder_coin'):
+            self.builder_coin.configure(values=list(self.coin_map))
+            if self.builder_coin.get() not in self.coin_map:
+                self.builder_coin.set(default_coin(self.coin_map))
 
     def _coin_form_symbol(self):
         return self.coin_symbol_entry.get().strip().upper()
