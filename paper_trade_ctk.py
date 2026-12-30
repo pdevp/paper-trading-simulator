@@ -561,6 +561,8 @@ class PaperTradeCTkApp(ctk.CTk):
         self.target_entry = self._entry(target_row, width=120,
                                         placeholder='Price')
         self.target_entry.pack(side='left', padx=(0, GAP_SM))
+        self.target_entry.bind('<Return>',
+                               lambda _e: self._submit_order())
         self.order_submit_btn = self._button(
             target_row, 'Place Limit Buy', self._submit_order,
             accent=True, width=150)
@@ -806,6 +808,8 @@ class PaperTradeCTkApp(ctk.CTk):
         self.lab_goal_entry.insert(
             0, 'Beat buy-and-hold with lower drawdown, '
                'at most a few trades a week')
+        self.lab_goal_entry.bind('<Return>',
+                                 lambda _e: self.gui_run_lab())
         self.lab_goal_entry.grid(row=1, column=0, columnspan=8,
                                  sticky='ew', pady=(6, GAP_SM))
         row = ctk.CTkFrame(form, fg_color='transparent')
@@ -2187,7 +2191,11 @@ class PaperTradeCTkApp(ctk.CTk):
 
         # Indicator overlays, warmed up over the full cached history.
         all_closes = [c['close'] for c in all_candles]
-        legend_x = pad_x + 150
+        _high_item = canvas.create_text(
+            pad_x, 9, anchor='w', fill=MUTED, font=('Segoe UI', 9),
+            text=f'High {format_price(high)}')
+        _bbox = canvas.bbox(_high_item)
+        legend_x = (_bbox[2] + 12) if _bbox else pad_x + 150
         for shown, series, line_color, label in [
                 (self.show_sma, sma_series(all_closes, 20), SMA_COLOR,
                  'SMA 20'),
@@ -2222,10 +2230,35 @@ class PaperTradeCTkApp(ctk.CTk):
                                font=('Segoe UI', 9, 'bold'),
                                text=f'Avg cost {format_price(cost)}')
 
+        # Pending order / alert levels for this coin.
+        _pf = self.load()
+        for _o in _pf.get('orders', []):
+            if _o.get('coin') != coin or _o.get('status') != 'pending':
+                continue
+            _lvl = _o.get('limit_price') or _o.get('trigger_price')
+            if _lvl and low <= _lvl <= high:
+                _y = y_of(_lvl)
+                canvas.create_line(pad_x, _y, width - pad_x, _y,
+                                   fill='#f59e0b', dash=(2, 3), width=1)
+                canvas.create_text(
+                    width - pad_x, _y - 8, anchor='e', fill='#f59e0b',
+                    font=('Segoe UI', 8),
+                    text=f"#{_o.get('id')} {_o.get('type', '')} "
+                         f"{format_price(_lvl)}")
+        for _a in _pf.get('alerts', []):
+            if _a.get('coin') != coin or _a.get('triggered'):
+                continue
+            _lvl = _a.get('price')
+            if _lvl and low <= _lvl <= high:
+                _y = y_of(_lvl)
+                canvas.create_line(pad_x, _y, width - pad_x, _y,
+                                   fill='#38bdf8', dash=(2, 3), width=1)
+                canvas.create_text(
+                    pad_x, _y - 8, anchor='w', fill='#38bdf8',
+                    font=('Segoe UI', 8),
+                    text=f"Alert {format_price(_lvl)}")
+
         change = (closes[-1] - closes[0]) / closes[0] * 100
-        canvas.create_text(pad_x, 9, anchor='w', fill=MUTED,
-                           font=('Segoe UI', 9),
-                           text=f'High {format_price(high)}')
         canvas.create_text(width - pad_x, 9, anchor='e', fill=color,
                            font=('Segoe UI', 9, 'bold'),
                            text=f'{change:+.2f}%')
@@ -2251,10 +2284,16 @@ class PaperTradeCTkApp(ctk.CTk):
         x = x_of(index)
         canvas.create_line(x, view['pad_top'], x, view['bottom'],
                            fill=MUTED, dash=(3, 3), tags='crosshair')
+        canvas.create_line(view.get('pad_x', 8), event.y,
+                           canvas.winfo_width() - view.get('pad_x', 8),
+                           event.y, fill=MUTED, dash=(2, 4),
+                           tags='crosshair')
         volume = candle.get('volume', 0.0)
         vol_text = (f'{volume:,.0f}' if volume >= 1
                     else f'{volume:.4f}'.rstrip('0'))
-        text = (f"O {format_price(candle['open'])}  "
+        _when = time.strftime('%Y-%m-%d %H:%M',
+                              time.localtime(candle.get('time', 0)))
+        text = (f"{_when}  O {format_price(candle['open'])}  "
                 f"H {format_price(candle['high'])}  "
                 f"L {format_price(candle['low'])}  "
                 f"C {format_price(candle['close'])}  Vol {vol_text}")
