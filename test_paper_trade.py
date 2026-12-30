@@ -546,10 +546,12 @@ class TestChartRanges(unittest.TestCase):
         # (interval minutes, points) must span the labelled window and
         # stay within Kraken's 720-candle limit.
         spans = {'10m': 10, '30m': 30, '1H': 60, '6H': 360, '24H': 1440, '7D': 10080,
-                 '30D': 43200}
+                 '30D': 43200, '20D': 28800, '2M': 86400,
+                 '6M': 259200, '1Y': 525600, '5Y': 2620800,
+                 '10Y': 5241600}
         self.assertEqual(set(pt.CHART_RANGES), set(spans))
         for label, (interval, points) in pt.CHART_RANGES.items():
-            self.assertIn(interval, (1, 5, 15, 30, 60))
+            self.assertIn(interval, (1, 5, 15, 30, 60, 1440, 10080))
             self.assertEqual(interval * points, spans[label])
             self.assertLessEqual(points, 720)
 

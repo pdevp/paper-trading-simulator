@@ -300,7 +300,13 @@ CHART_RANGES = {
     '6H': (5, 72),     # 5-minute candles, last 6 hours
     '24H': (15, 96),   # 15-minute candles, last day
     '7D': (60, 168),   # hourly candles, last week
+    '20D': (1440, 20),     # daily candles
     '30D': (60, 720),  # hourly candles, last month
+    '2M': (1440, 60),      # daily, ~2 months
+    '6M': (1440, 180),     # daily, ~6 months
+    '1Y': (1440, 365),     # daily, ~1 year
+    '5Y': (10080, 260),    # weekly, ~5 years
+    '10Y': (10080, 520),   # weekly, ~10 years
 }
 
 
