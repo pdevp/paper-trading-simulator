@@ -2553,7 +2553,18 @@ def evaluate_strategy(record, run, candles, current_price=None,
     # Indicators that need more history than we have read as "not
     # met" in the series; say so plainly instead of implying the
     # rule was checked and failed.
-    windows = [c.get('window') or 0
+    def _warmup(c):
+        w = c.get('window') or 0
+        ind = c.get('indicator')
+        if ind in ('macd', 'macd_signal'):
+            return 26 + w
+        if ind == 'adx':
+            return 2 * w + 1
+        if ind in ('atr', 'donchian_high', 'donchian_low', 'mfi',
+                   'supertrend', 'stochastic', 'bollinger'):
+            return w + 1
+        return w
+    windows = [_warmup(c)
                for c in strategy['entry'] + strategy['exit']]
     windows += [c.get('compare_window') or 0
                 for c in strategy['entry'] + strategy['exit']]
@@ -2601,7 +2612,7 @@ def evaluate_strategy(record, run, candles, current_price=None,
 
 
 def execute_strategy_signal(portfolio, record, run, coin, signal,
-                            price):
+                            price, approved_dollars=None):
     """Execute an approved buy/sell signal. Paper money only.
 
     Buy: spends position_pct% of the portfolio's available cash
@@ -2637,8 +2648,13 @@ def execute_strategy_signal(portfolio, record, run, coin, signal,
             raise ValueError(
                 f"'{strategy['name']}' already holds a position "
                 f"in {coin}; refusing to double-buy.")
-        dollars = round(portfolio.get('cash', 0)
-                        * strategy['position_pct'] / 100, 2)
+        dollars = (approved_dollars if approved_dollars
+                   else round(portfolio.get('cash', 0)
+                              * strategy['position_pct'] / 100, 2))
+        if dollars > portfolio.get('cash', 0):
+            raise ValueError(
+                'Approved amount exceeds available cash now; '
+                're-run to get a fresh proposal.')
         if dollars <= 0:
             raise ValueError(
                 f"No available cash to buy with (cash is "

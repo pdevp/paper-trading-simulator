@@ -2109,8 +2109,10 @@ class PaperTradeCTkApp(ctk.CTk):
         interval, count = CHART_RANGES[self.chart_range]
         key = (coin, interval)
         cached = self.chart_cache.get(key)
-        expired = (cached and len(cached) and cached[-1]['time'] + interval * 60
-                   < time.time())
+        expired = (cached is not None and
+                   (not len(cached)
+                    or cached[-1]['time'] + interval * 60
+                    < time.time()))
         retry_after = getattr(self, '_chart_retry_after', {})
         if (key not in self.chart_cache or expired) and not getattr(
                 self, '_chart_fetching', None) and \
@@ -3170,7 +3172,8 @@ class PaperTradeCTkApp(ctk.CTk):
             return
         try:
             trade = ai_strategy.execute_strategy_signal(
-                portfolio, record, run, coin, signal, price)
+                portfolio, record, run, coin, signal, price,
+                approved_dollars=dollars if signal['action'] == 'buy' else None)
         except ValueError as e:
             self.save(portfolio)
             self.lab_lines.append(f'Error: {e}')
