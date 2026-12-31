@@ -2268,7 +2268,8 @@ def strategy_to_python(record, coin_map=None):
             paper_trade.rsi_series, _indicator_series,
             _condition_series, backtest_strategy))
     lines = [
-        '"""' + strategy['name'] + ' - exported from the '
+        '"""' + strategy['name'].replace('"', "'") +
+        ' - exported from the '
         'paper-trading simulator.',
         '',
         describe_strategy(strategy, interval),
@@ -2336,26 +2337,26 @@ def strategy_to_python(record, coin_map=None):
         '    candles = fetch_candles()',
         '    result = backtest_strategy(candles, STRATEGY,',
         '                               interval=INTERVAL)',
-        '    print(f"{STRATEGY["name"]} on {COIN} '
+        '    print(f"{STRATEGY[\'name\']} on {COIN} '
         '({INTERVAL} candles, "',
         '          f"{len(candles)} closed candles)")',
-        '    print(f"Backtest: ${result["starting_cash"]:,.2f} '
+        '    print(f"Backtest: ${result[\'starting_cash\']:,.2f} '
         '-> "',
-        '          f"${result["final_value"]:,.2f} "',
-        '          f"({result["return_pct"]:+.2f}%) vs '
+        '          f"${result[\'final_value\']:,.2f} "',
+        '          f"({result[\'return_pct\']:+.2f}%) vs '
         'buy-and-hold "',
-        '          f"{result["buy_hold_pct"]:+.2f}%")',
+        '          f"{result[\'buy_hold_pct\']:+.2f}%")',
         '    print(f"Max drawdown '
-        '{result["max_drawdown_pct"]:.1f}% - "',
-        '          f"Sharpe {result["sharpe"]:.2f} - "',
-        '          f"{result["trade_count"]} trades")',
+        '{result[\'max_drawdown_pct\']:.1f}% - "',
+        '          f"Sharpe {result[\'sharpe\']:.2f} - "',
+        '          f"{result[\'trade_count\']} trades")',
         '    cache = {}',
         '    entry = all(_condition_series(candles, c, cache)[-1]',
-        '                for c in STRATEGY["entry"])',
+        '                for c in STRATEGY[\'entry\'])',
         '    exit_ = any(_condition_series(candles, c, cache)[-1]',
-        '                for c in STRATEGY["exit"])',
+        '                for c in STRATEGY[\'exit\'])',
         '    print(f"Last closed candle close: '
-        '{candles[-1]["close"]:g}")',
+        '{candles[-1][\'close\']:g}")',
         '    print(f"Entry rule met: {entry} - '
         'Exit rule met: {exit_}")',
         '',

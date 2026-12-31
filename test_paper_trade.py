@@ -3156,3 +3156,15 @@ class TestNonFinite(unittest.TestCase):
                                           float('nan'))):
             with self.assertRaises(ValueError):
                 fn()
+
+
+class TestExportNameEscape(unittest.TestCase):
+    def test_quote_in_name_compiles(self):
+        record = {'name': 'x"""y', 'coin': 'BTC', 'interval': 'daily',
+                  'strategy': {'name': 'x"""y',
+                               'entry': [{'indicator': 'rsi', 'window': 14,
+                                          'op': '<', 'value': 30}],
+                               'exit': [{'indicator': 'rsi', 'window': 14,
+                                         'op': '>', 'value': 70}],
+                               'position_pct': 50}}
+        compile(ai.strategy_to_python(record), 'x.py', 'exec')
