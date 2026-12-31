@@ -381,13 +381,9 @@ def fetch_candles(coin, interval=60, coin_map=None):
             'high': float(c[2]), 'low': float(c[3]),
             'close': float(c[4]),
             'volume': float(c[6]) if len(c) > 6 else 0.0}
-    merged = [stored[t] for t in sorted(stored)]
-    try:
-        os.makedirs(os.path.dirname(store_path), exist_ok=True)
-        _atomic_write_json(merged, store_path)
-    except OSError:
-        pass
-    return merged
+    # Read-only: candle_collector.py is the single writer of the
+    # store; the app only merges stored + fresh in memory.
+    return [stored[t] for t in sorted(stored)]
 
 
 def fetch_ohlc(coin, interval=60, coin_map=None):
