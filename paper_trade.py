@@ -1264,7 +1264,10 @@ def export_report_csv(portfolio, prices, path='report.csv'):
             value = held * prices.get(coin, 0) if held > 0 else 0.0
             net = entry['out'] + value - entry['in']
             percent = (net / entry['in'] * 100) if entry['in'] else 0.0
-            writer.writerow([coin, f"{entry['in']:.2f}",
+            label = coin + (' (no price - removed)'
+                            if held > 0 and coin not in prices
+                            else '')
+            writer.writerow([label, f"{entry['in']:.2f}",
                              f"{entry['out']:.2f}", f"{value:.2f}",
                              f"{entry['fees']:.2f}", f"{net:.2f}",
                              f"{percent:.2f}"])
