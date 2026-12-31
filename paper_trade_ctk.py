@@ -182,6 +182,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self.list_items = {}     # view -> [(kind, id) or None per line]
         self.coin_map = {}
         self.ws_queue = queue.Queue()  # ticks from the stream thread
+        self.ui_queue = queue.Queue()  # callbacks from workers
         self.ws_app = None
         self.ws_live = False
         self.ws_symbols = set()
@@ -1198,7 +1199,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 text = '\n'.join(ai_strategy.format_saved_backtest(result))
             except Exception as e:
                 text = f'Backtest failed: {e}'
-            self.after(0, lambda: self._builder_backtest_done(text))
+            self.ui_queue.put(lambda: self._builder_backtest_done(text))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -2003,6 +2004,12 @@ class PaperTradeCTkApp(ctk.CTk):
 
     def drain_stream(self):
         """Apply queued stream ticks: prices, orders/alerts, redraw."""
+        while True:
+            try:
+                callback = self.ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            callback()
         updates = {}
         try:
             while True:
@@ -2129,10 +2136,10 @@ class PaperTradeCTkApp(ctk.CTk):
                     data = fetch_candles(coin, interval=interval,
                                          coin_map=coin_map)
                 except Exception as e:
-                    self.after(0, lambda err=str(e):
-                               self._chart_failed(key, err))
+                    self.ui_queue.put(
+                        lambda err=str(e): self._chart_failed(key, err))
                 else:
-                    self.after(0, lambda: self._chart_loaded(key, data))
+                    self.ui_queue.put(lambda: self._chart_loaded(key, data))
 
             threading.Thread(target=_fetch, daemon=True).start()
         if key not in self.chart_cache:
