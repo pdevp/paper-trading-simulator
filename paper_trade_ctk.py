@@ -2094,7 +2094,7 @@ class PaperTradeCTkApp(ctk.CTk):
     def _chart_loaded(self, key, data):
         if data is not None:
             self.chart_cache[key] = data
-            if not data:
+            if len(data) < 2:
                 if not hasattr(self, '_chart_retry_after'):
                     self._chart_retry_after = {}
                 self._chart_retry_after[key] = time.time() + 60
