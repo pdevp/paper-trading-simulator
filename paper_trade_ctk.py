@@ -18,6 +18,7 @@ set PAPER_TRADE_STRATEGIES to point elsewhere)
 file (handy for trying it on a copy first).
 """
 
+import math
 import os
 from datetime import datetime
 import queue
@@ -128,7 +129,7 @@ def badge_names(portfolio, lab_running=False):
 def trade_preview(dollars, coin, price, cash, held_value,
                   side='buy'):
     """Pure: (text, ok) side-aware preview."""
-    if dollars <= 0:
+    if not math.isfinite(dollars) or dollars <= 0:
         return 'Amount must be more than $0.', False
     if side == 'sell':
         if dollars > held_value:
@@ -1274,7 +1275,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 text='Enter a dollar amount, e.g. 100',
                 text_color=RED)
             return
-        if dollars <= 0:
+        if not math.isfinite(dollars) or dollars <= 0:
             self.amount_entry.configure(border_color=RED)
             self.trade_preview_label.configure(
                 text='Amount must be more than $0.', text_color=RED)
@@ -2439,7 +2440,7 @@ class PaperTradeCTkApp(ctk.CTk):
             self.set_status(f"Error: '{text}' is not a number of "
                             f'dollars.', RED)
             return None
-        if dollars <= 0:
+        if not math.isfinite(dollars) or dollars <= 0:
             self.set_status('Error: amount must be more than $0.', RED)
             return None
         return dollars
@@ -2452,7 +2453,7 @@ class PaperTradeCTkApp(ctk.CTk):
             self.set_status(f"Error: target '{text}' is not a number.",
                             RED)
             return None
-        if target <= 0:
+        if not math.isfinite(target) or target <= 0:
             self.set_status('Error: target price must be more than $0.',
                             RED)
             return None
@@ -3128,7 +3129,7 @@ class PaperTradeCTkApp(ctk.CTk):
             dollars = round(portfolio['cash']
                             * strategy.get('position_pct', 100)
                             / 100, 2)
-            if dollars <= 0:
+            if not math.isfinite(dollars) or dollars <= 0:
                 self.save(portfolio)
                 self.lab_lines.append(
                     f'  Buy signal, but no available cash to spend '

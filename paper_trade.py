@@ -1065,7 +1065,7 @@ def parse_limit_args(args, coin_map=None):
     except ValueError:
         print("Error: dollars and limit price must be numbers.")
         return None
-    if dollars <= 0 or limit_price <= 0:
+    if not math.isfinite(dollars) or dollars <= 0 or not math.isfinite(limit_price) or limit_price <= 0:
         print("Error: dollars and limit price must be more than $0.")
         return None
     return kind, coin, dollars, limit_price
@@ -1124,7 +1124,7 @@ def parse_protective_args(args, command, coin_map=None):
     except ValueError:
         print(f"Error: dollars and {trigger_name} must be numbers.")
         return None
-    if dollars <= 0 or trigger <= 0:
+    if not math.isfinite(dollars) or dollars <= 0 or not math.isfinite(trigger) or trigger <= 0:
         print(f"Error: dollars and {trigger_name} must be more than $0.")
         return None
     if command == 'trailing-stop' and trigger >= 100:
