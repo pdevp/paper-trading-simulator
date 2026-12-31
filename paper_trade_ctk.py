@@ -2095,16 +2095,28 @@ class PaperTradeCTkApp(ctk.CTk):
         interval, count = CHART_RANGES[self.chart_range]
         key = (coin, interval)
         cached = self.chart_cache.get(key)
-        if cached and cached[-1]['time'] + interval * 60 < time.time():
-            del self.chart_cache[key]  # last candle closed; refetch
-        if key not in self.chart_cache:
-            try:
-                self.chart_cache[key] = fetch_candles(
-                    coin, interval=interval, coin_map=self.coin_map)
-            except (requests.exceptions.RequestException, KrakenError,
-                    KeyError) as e:
-                canvas.create_text(width // 2, height // 2, fill=MUTED,
-                                   text=f'Chart unavailable: {e}')
+        expired = (cached and cached[-1]['time'] + interval * 60
+                   < time.time())
+        if (key not in self.chart_cache or expired) and not getattr(
+                self, '_chart_fetching', None):
+            self._chart_fetching = key
+
+            def _fetch():
+                try:
+                    data = fetch_candles(coin, interval=interval,
+                                         coin_map=self.coin_map)
+                    self.chart_cache[key] = data
+                except Exception:
+                    pass  # keep stale cache; retry next expiry
+                finally:
+                    self._chart_fetching = None
+                    self.after(0, self.draw_chart)
+
+            threading.Thread(target=_fetch, daemon=True).start()
+            if key not in self.chart_cache:
+                canvas.create_text(width // 2, height // 2,
+                                   fill=MUTED,
+                                   text='Loading chart...')
                 return
         all_candles = self.chart_cache[key]
         candles = all_candles[-count:]
