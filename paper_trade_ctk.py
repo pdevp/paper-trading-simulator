@@ -1,13 +1,12 @@
 """CustomTkinter GUI for the paper-trading simulator.
 
-The full-featured GUI: everything the Tkinter GUI (paper_trade_gui.py)
+The GUI:
 does -- live WebSocket price stream, limit/protective orders, price
 alerts, coin management, backtesting, portfolio value history, and
 the AI Strategy Lab -- with modern rounded CustomTkinter widgets and
-native selectable/copyable text in every tab. The Tkinter GUI stays
-as a no-dependency fallback; both share the same portfolio.json and
-core logic (paper_trade.py / ai_strategy.py), so you can switch
-between them freely. Trades made here are real paper trades.
+native selectable/copyable text in every tab. Shares
+portfolio.json and core logic (paper_trade.py / ai_strategy.py)
+with the CLI. Trades made here are real paper trades.
 
 Install and run (from the repo folder):
     pip install -r requirements.txt
@@ -37,7 +36,7 @@ except ImportError:
           "    pip install -r requirements.txt\n"
           "or just:  pip install customtkinter\n"
           "then run:  python paper_trade_ctk.py\n"
-          "(The Tkinter GUI, paper_trade_gui.py, needs no install.)")
+          "(Install it with: pip install customtkinter)")
     sys.exit(1)
 
 import requests

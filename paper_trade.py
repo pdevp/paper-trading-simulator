@@ -100,11 +100,15 @@ def portfolio_path(path=None):
         or 'portfolio.json'
 
 
+def _reject_constant(value):
+    raise ValueError(f'Non-finite value {value} in portfolio file')
+
+
 def load_portfolio(path=None):
     path = portfolio_path(path)
     try:
         with open(path, 'r') as f:
-            return normalize_portfolio(json.load(f))
+            return normalize_portfolio(json.load(f, parse_constant=_reject_constant))
     except FileNotFoundError:
         return normalize_portfolio({'cash': STARTING_CASH, 'holdings': {}})
     except json.JSONDecodeError:
@@ -629,11 +633,11 @@ def place_protective_order(portfolio, kind, coin, dollars, trigger,
         raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(coin_map)}")
     if not math.isfinite(dollars) or dollars <= 0:
         raise ValueError("Order amount must be more than $0.")
-    if trigger <= 0:
+    if not math.isfinite(trigger) or trigger <= 0:
         raise ValueError("Trigger must be more than $0.")
     if kind == 'trailing_stop' and trigger >= 100:
         raise ValueError("Trailing stop percent must be under 100.")
-    if current_price is not None and current_price <= 0:
+    if current_price is not None and (not math.isfinite(current_price) or current_price <= 0):
         raise ValueError("Current price must be more than $0.")
     order = {
         'id': portfolio['next_order_id'],

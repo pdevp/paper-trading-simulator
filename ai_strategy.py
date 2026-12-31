@@ -2268,7 +2268,7 @@ def strategy_to_python(record, coin_map=None):
             paper_trade.rsi_series, _indicator_series,
             _condition_series, backtest_strategy))
     lines = [
-        '"""' + strategy['name'].replace('"', "'") +
+        '"""' + strategy['name'].replace('\\', '/').replace('"', "'") +
         ' - exported from the '
         'paper-trading simulator.',
         '',
@@ -2376,7 +2376,7 @@ def activate_strategy(portfolio, record, coin, price):
     point); re-activating the same name+coin returns the existing
     run untouched — benchmark, open position, and totals are never
     reset by checking again."""
-    if price is None or price <= 0:
+    if price is None or not math.isfinite(price) or price <= 0:
         raise ValueError("Activation price must be more than $0.")
     name = record.get('name') if isinstance(record, dict) else None
     if not name:
@@ -2489,7 +2489,7 @@ def evaluate_strategy(record, run, candles, current_price=None,
                   if c.get('time') is None
                   or c['time'] + minutes * 60 <= now]
     last = closed[-1] if closed else None
-    if current_price is not None and current_price <= 0:
+    if current_price is not None and (not math.isfinite(current_price) or current_price <= 0):
         raise ValueError("Current price must be more than $0.")
     price = current_price if current_price is not None else (
         last['close'] if last else None)
@@ -2629,7 +2629,7 @@ def execute_strategy_signal(portfolio, record, run, coin, signal,
         raise ValueError(
             f"Nothing to execute: signal action is "
             f"{action!r}, not 'buy' or 'sell'.")
-    if price is None or price <= 0:
+    if price is None or not math.isfinite(price) or price <= 0:
         raise ValueError("Price must be more than $0.")
     source = f"strategy:{strategy['name']}"
     if action == 'buy':
