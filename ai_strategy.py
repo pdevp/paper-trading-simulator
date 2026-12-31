@@ -2560,13 +2560,14 @@ def evaluate_strategy(record, run, candles, current_price=None,
             return 26 + w
         if ind == 'adx':
             return 2 * w + 1
-        if ind in ('atr', 'donchian_high', 'donchian_low', 'mfi',
+        if ind in ('rsi', 'atr', 'donchian_high', 'donchian_low', 'mfi',
                    'supertrend', 'stochastic', 'bollinger'):
             return w + 1
         return w
     windows = [_warmup(c)
                for c in strategy['entry'] + strategy['exit']]
-    windows += [c.get('compare_window') or 0
+    windows += [_warmup({'indicator': c.get('compare_indicator'),
+                          'window': c.get('compare_window') or 0})
                 for c in strategy['entry'] + strategy['exit']]
     needed = max(windows + [1])
     if len(closed) < needed:
