@@ -1238,8 +1238,7 @@ class PaperTradeCTkApp(ctk.CTk):
         if value.startswith('Alert'):
             return
         if value in ('Limit Sell', 'Stop', 'Take', 'Trail %'):
-            held = max(0.0, portfolio['holdings'].get(coin, 0)
-                       - reserved_amount(portfolio, coin))
+            held = max(0.0, portfolio['holdings'].get(coin, 0))
             price = self.prices.get(coin, 0)
             if value != 'Trail %':
                 try:
@@ -1281,8 +1280,7 @@ class PaperTradeCTkApp(ctk.CTk):
                 text='Amount must be more than $0.', text_color=RED)
             return
         portfolio = self.load()
-        held = max(0.0, portfolio['holdings'].get(coin, 0)
-                   - reserved_amount(portfolio, coin))
+        held = max(0.0, portfolio['holdings'].get(coin, 0))
         side = ('sell' if self.order_type.get() in
                 ('Limit Sell', 'Stop', 'Take', 'Trail %')
                 else 'buy')
@@ -3119,9 +3117,12 @@ class PaperTradeCTkApp(ctk.CTk):
             parent=self)
         # Reload: background fills/snapshots during the dialog must
         # not be overwritten by the pre-dialog snapshot.
+        _peak = run.get('peak_price')
         portfolio = self.load()
         run = ai_strategy.activate_strategy(portfolio, record, coin,
                                             price)
+        if _peak:
+            run['peak_price'] = max(run.get('peak_price') or 0, _peak)
         if not approved:
             self.save(portfolio)
             self.lab_lines.append(
