@@ -2146,8 +2146,8 @@ class PaperTradeCTkApp(ctk.CTk):
         candles = all_candles[-count:]
         if len(candles) < 2:
             canvas.create_text(width // 2, height // 2, fill=MUTED,
-                               text='Not enough candles for '
-                                    'this range.')
+                               text='Not enough candles yet - '
+                                    'retrying shortly.')
             return
         offset = len(all_candles) - len(candles)
         closes = [c['close'] for c in candles]

@@ -1802,7 +1802,8 @@ def check_orders_and_alerts(portfolio, quiet=False):
             print(event)
     elif not quiet:
         summary = ', '.join(f"{coin} {format_price(prices[coin])}"
-                            for coin in coins if coin in prices)
+                            for coin in coins if coin in prices) \
+            or 'no priced coins'
         print(f"Checked: {summary}. Nothing filled or triggered yet.")
     return events
 
