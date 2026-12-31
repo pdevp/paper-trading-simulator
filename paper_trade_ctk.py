@@ -2083,7 +2083,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self.draw_chart()
 
     def _chart_loaded(self, key, data):
-        if data:
+        if data is not None:
             self.chart_cache[key] = data
         self._chart_fetching = None
         self.draw_chart()
@@ -2140,6 +2140,9 @@ class PaperTradeCTkApp(ctk.CTk):
         all_candles = self.chart_cache[key]
         candles = all_candles[-count:]
         if len(candles) < 2:
+            canvas.create_text(width // 2, height // 2, fill=MUTED,
+                               text='Not enough candles for '
+                                    'this range.')
             return
         offset = len(all_candles) - len(candles)
         closes = [c['close'] for c in candles]
@@ -2250,7 +2253,8 @@ class PaperTradeCTkApp(ctk.CTk):
             legend_x += 58
 
         # Dashed line at average cost, when this coin is held.
-        cost = avg_cost(self.load(), coin)
+        _pf = self.load()
+        cost = avg_cost(_pf, coin)
         if cost is not None and low <= cost <= high:
             y = y_of(cost)
             canvas.create_line(pad_x, y, width - pad_x, y,
@@ -2261,7 +2265,6 @@ class PaperTradeCTkApp(ctk.CTk):
                                text=f'Avg cost {format_price(cost)}')
 
         # Pending order / alert levels for this coin.
-        _pf = self.load()
         for _o in _pf.get('orders', []):
             if _o.get('coin') != coin or _o.get('status') != 'pending':
                 continue
@@ -3318,6 +3321,9 @@ class PaperTradeCTkApp(ctk.CTk):
         return self.coin_symbol_entry.get().strip().upper()
 
     def _after_coin_change(self, message):
+        self.chart_cache.clear()
+        if hasattr(self, '_chart_retry_after'):
+            self._chart_retry_after.clear()
         self.rebuild_coin_menu()
         self.refresh_now()  # stream resubscribes in _apply_refresh
         self.set_view('coins')
