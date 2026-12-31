@@ -3144,3 +3144,15 @@ class TestReviewRegressions(unittest.TestCase):
                          'limit_price': 200, 'reserved_amount': 1.0,
                          'status': 'pending'}]
         self.assertIsNone(pt.record_value_snapshot(pf, {}))
+
+
+class TestNonFinite(unittest.TestCase):
+    def test_nan_rejected(self):
+        pf = pt.normalize_portfolio({'cash': 1000, 'holdings': {}})
+        for fn in (lambda: pt.apply_buy(pf, 'BTC', float('nan'), 100),
+                   lambda: pt.place_limit_order(pf, 'buy', 'BTC',
+                                                float('inf'), 100),
+                   lambda: pt.place_alert(pf, 'BTC', 'above',
+                                          float('nan'))):
+            with self.assertRaises(ValueError):
+                fn()

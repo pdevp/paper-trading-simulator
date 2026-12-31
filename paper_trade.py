@@ -130,7 +130,7 @@ def _atomic_write_json(data, path):
     portfolio has always been saved)."""
     tmp_path = path + '.tmp'
     with open(tmp_path, 'w') as f:
-        json.dump(data, f, indent=2)
+        json.dump(data, f, indent=2, allow_nan=False)
         f.write('\n')
         f.flush()
         os.fsync(f.fileno())
@@ -494,9 +494,9 @@ def apply_buy(portfolio, coin, dollars, price, reserved=False, source='market'):
     was placed, so it is not deducted again.
     """
     normalize_portfolio(portfolio)
-    if dollars <= 0:
+    if not math.isfinite(dollars) or dollars <= 0:
         raise ValueError("Buy amount must be more than $0.")
-    if price <= 0:
+    if not math.isfinite(price) or price <= 0:
         raise ValueError("Price must be more than $0.")
     if not reserved and dollars > portfolio['cash']:
         raise ValueError(f"Not enough cash. You have ${portfolio['cash']:,.2f}.")
@@ -517,9 +517,9 @@ def apply_sell(portfolio, coin, dollars, price, reserved_amount=0.0,
     of it not needed for the sale goes back into holdings.
     """
     normalize_portfolio(portfolio)
-    if dollars <= 0:
+    if not math.isfinite(dollars) or dollars <= 0:
         raise ValueError("Sell amount must be more than $0.")
-    if price <= 0:
+    if not math.isfinite(price) or price <= 0:
         raise ValueError("Price must be more than $0.")
     amount = dollars / price
     held = portfolio['holdings'].get(coin, 0)
@@ -566,9 +566,9 @@ def place_limit_order(portfolio, kind, coin, dollars, limit_price):
     if coin not in coin_map:
         raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(coin_map)}")
     dollars = round(dollars, 2)
-    if dollars <= 0:
+    if not math.isfinite(dollars) or dollars <= 0:
         raise ValueError("Limit order amount must be more than $0.")
-    if limit_price <= 0:
+    if not math.isfinite(limit_price) or limit_price <= 0:
         raise ValueError("Limit price must be more than $0.")
     order = {
         'id': portfolio['next_order_id'],
@@ -620,13 +620,14 @@ def place_protective_order(portfolio, kind, coin, dollars, trigger,
     it is then worth rather than failing.
     """
     normalize_portfolio(portfolio)
+    dollars = round(dollars, 2) if dollars == dollars else dollars
     if kind not in PROTECTIVE_KINDS:
         raise ValueError(f"Protective order kind must be one of "
                          f"{', '.join(PROTECTIVE_KINDS)}.")
     coin_map = get_coins(portfolio)
     if coin not in coin_map:
         raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(coin_map)}")
-    if dollars <= 0:
+    if not math.isfinite(dollars) or dollars <= 0:
         raise ValueError("Order amount must be more than $0.")
     if trigger <= 0:
         raise ValueError("Trigger must be more than $0.")
@@ -799,7 +800,7 @@ def place_alert(portfolio, coin, direction, target_price):
         raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(coin_map)}")
     if direction not in ('above', 'below'):
         raise ValueError("Alert direction must be 'above' or 'below'.")
-    if target_price <= 0:
+    if not math.isfinite(target_price) or target_price <= 0:
         raise ValueError("Alert price must be more than $0.")
     alert = {
         'id': portfolio['next_alert_id'],
@@ -1005,7 +1006,7 @@ def parse_trade_args(args, command, coin_map=None):
     except ValueError:
         print(f"Error: '{args[0]}' is not a coin ({', '.join(coin_map)}) or a number of dollars.")
         return None
-    if dollars <= 0:
+    if not math.isfinite(dollars) or dollars <= 0:
         print(f"Error: {command} amount must be more than $0.")
         return None
     return coin, dollars
@@ -1067,7 +1068,7 @@ def parse_alert_args(args, coin_map=None):
     except ValueError:
         print("Error: target price must be a number.")
         return None
-    if target_price <= 0:
+    if not math.isfinite(target_price) or target_price <= 0:
         print("Error: target price must be more than $0.")
         return None
     return coin, args[0].lower(), target_price
@@ -2315,7 +2316,7 @@ def strategies_run_command(portfolio, args):
     if signal['action'] == 'buy':
         dollars = round(portfolio['cash']
                         * strategy.get('position_pct', 100) / 100, 2)
-        if dollars <= 0:
+        if not math.isfinite(dollars) or dollars <= 0:
             save_portfolio(portfolio)
             print(f"  Buy signal, but no available cash to spend "
                   f"(cash ${portfolio['cash']:,.2f}; cash reserved "
