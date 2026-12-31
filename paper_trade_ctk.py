@@ -2082,6 +2082,20 @@ class PaperTradeCTkApp(ctk.CTk):
         self.show_volume = self.volume_var.get()
         self.draw_chart()
 
+    def _chart_loaded(self, key, data):
+        if data:
+            self.chart_cache[key] = data
+        self._chart_fetching = None
+        self.draw_chart()
+
+    def _chart_failed(self, key, error):
+        if not hasattr(self, '_chart_retry_after'):
+            self._chart_retry_after = {}
+        self._chart_retry_after[key] = time.time() + 15
+        self._chart_fetching = None
+        if key not in self.chart_cache:
+            self.set_status(f'Chart unavailable: {error}', RED)
+
     def draw_chart(self):
         coin = self.coin_var.get()
         self.chart_title.configure(text=f'{coin} price chart')
@@ -2095,29 +2109,29 @@ class PaperTradeCTkApp(ctk.CTk):
         interval, count = CHART_RANGES[self.chart_range]
         key = (coin, interval)
         cached = self.chart_cache.get(key)
-        expired = (cached and cached[-1]['time'] + interval * 60
+        expired = (cached and len(cached) and cached[-1]['time'] + interval * 60
                    < time.time())
+        retry_after = getattr(self, '_chart_retry_after', {})
         if (key not in self.chart_cache or expired) and not getattr(
-                self, '_chart_fetching', None):
+                self, '_chart_fetching', None) and \
+                time.time() >= retry_after.get(key, 0):
             self._chart_fetching = key
+            coin_map = dict(self.coin_map)
 
             def _fetch():
                 try:
                     data = fetch_candles(coin, interval=interval,
-                                         coin_map=self.coin_map)
-                    self.chart_cache[key] = data
-                except Exception:
-                    pass  # keep stale cache; retry next expiry
-                finally:
-                    self._chart_fetching = None
-                    self.after(0, self.draw_chart)
+                                         coin_map=coin_map)
+                except Exception as e:
+                    self.after(0, lambda: self._chart_failed(key, e))
+                else:
+                    self.after(0, lambda: self._chart_loaded(key, data))
 
             threading.Thread(target=_fetch, daemon=True).start()
-            if key not in self.chart_cache:
-                canvas.create_text(width // 2, height // 2,
-                                   fill=MUTED,
-                                   text='Loading chart...')
-                return
+        if key not in self.chart_cache:
+            canvas.create_text(width // 2, height // 2, fill=MUTED,
+                               text='Loading chart...')
+            return
         all_candles = self.chart_cache[key]
         candles = all_candles[-count:]
         if len(candles) < 2:
