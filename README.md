@@ -19,10 +19,9 @@ coin Kraken lists against USD can be traded, charted, and alerted on.
 pip install -r requirements.txt
 ```
 
-(`websocket-client` powers the GUIs' live price stream. Without it a
-GUI still works, falling back to refreshing prices every 30 seconds.
-`customtkinter` is only needed for the CustomTkinter GUI below; the
-Tkinter GUI uses Tkinter, which ships with Python on Windows.)
+(`websocket-client` powers the GUI's live price stream. Without it
+the GUI still works, falling back to refreshing prices every 30
+seconds. `customtkinter` is required for the GUI.)
 
 ## Getting started
 
@@ -419,16 +418,12 @@ time.
 
 ## GUI
 
-Two GUIs, same features, same `portfolio.json` — use either, or both:
-
 ```powershell
-python paper_trade_ctk.py   # CustomTkinter (modern rounded widgets)
-python paper_trade_gui.py   # Tkinter (no extra install)
+python paper_trade_ctk.py
 ```
 
 The CustomTkinter GUI (`paper_trade_ctk.py`, needs
-`pip install customtkinter` — included in `requirements.txt`) is the
-full-featured one: live price stream, limit/protective orders, price
+`pip install customtkinter` — included in `requirements.txt`) is: live price stream, limit/protective orders, price
 alerts, coin management, backtesting, value history, and the AI
 Strategy Lab with Save rank #N, in rounded dark cards with an
 allocation bar chart and native selectable/copyable text in every tab
@@ -437,9 +432,7 @@ ask for confirmation first. Set `PAPER_TRADE_PORTFOLIO` to point it
 at a different portfolio file (e.g. a copy) if you want to try it
 without touching your real paper portfolio.
 
-The Tkinter GUI (`paper_trade_gui.py`) is the no-dependency fallback
-with the same feature set (allocation shown as a donut). Either way,
-you get a dark-themed window with:
+You get a dark-themed window with:
 
 - Total portfolio value, profit/loss (with percent), and cash at the top
 - A holdings table — one row per coin with amount, live price, 24-hour
@@ -460,8 +453,7 @@ you get a dark-themed window with:
   close and volume. High, low, and percent change are shown, and the
   current candle stretches live with the price stream
 - An allocation chart under the trade panel — cash vs each coin, with
-  percents and values, updated on every refresh (bars in the
-  CustomTkinter GUI, a donut in the Tkinter GUI)
+  percents and values, updated on every refresh
 - History, Report, Orders, Alerts, Coins, Backtest, Value, and
   Lab tabs
   with a scrollbar; the Backtest tab runs an SMA crossover (fast/slow
@@ -544,8 +536,6 @@ or mock Kraken's replies, so they need no network and never touch your
 real `portfolio.json` or `strategies.json` (strategy storage is
 pointed at a temp file via `PAPER_TRADE_STRATEGIES`).
 
-
-The CustomTkinter GUI (`paper_trade_ctk.py`) is the primary GUI. The Tkinter GUI (`paper_trade_gui.py`) is a no-dependency fallback and may lag new features.
 
 
 Export a saved strategy as a standalone Python script (private, never trades): `python paper_trade.py strategies export-python N`
