@@ -104,11 +104,23 @@ def _reject_constant(value):
     raise ValueError(f'Non-finite value {value} in portfolio file')
 
 
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f'Non-finite value {text} in file')
+    return value
+
+
+def _load_json_finite(f):
+    return json.load(f, parse_constant=_reject_constant,
+                     parse_float=_finite_float)
+
+
 def load_portfolio(path=None):
     path = portfolio_path(path)
     try:
         with open(path, 'r') as f:
-            return normalize_portfolio(json.load(f, parse_constant=_reject_constant))
+            return normalize_portfolio(_load_json_finite(f))
     except FileNotFoundError:
         return normalize_portfolio({'cash': STARTING_CASH, 'holdings': {}})
     except json.JSONDecodeError:
@@ -118,7 +130,7 @@ def load_portfolio(path=None):
         backup = path + '.bak'
         try:
             with open(backup, 'r') as f:
-                portfolio = normalize_portfolio(json.load(f))
+                portfolio = normalize_portfolio(_load_json_finite(f))
         except (FileNotFoundError, json.JSONDecodeError):
             raise ValueError(
                 f'{path} is corrupted and no readable backup ({backup}) '
@@ -190,7 +202,7 @@ def load_strategies(portfolio=None, portfolio_path=None, path=None):
               f'next portfolio save).')
     try:
         with open(path, 'r') as f:
-            saved = json.load(f)
+            saved = _load_json_finite(f)
         if not isinstance(saved, list):
             raise json.JSONDecodeError('not a list', '', 0)
         return saved
@@ -198,7 +210,7 @@ def load_strategies(portfolio=None, portfolio_path=None, path=None):
         backup = path + '.bak'
         try:
             with open(backup, 'r') as f:
-                saved = json.load(f)
+                saved = _load_json_finite(f)
             if not isinstance(saved, list):
                 raise json.JSONDecodeError('not a list', '', 0)
         except (FileNotFoundError, json.JSONDecodeError):
@@ -260,7 +272,10 @@ def resolve_coin_pair(pair):
 
 
 def fetch_price(coin='BTC', coin_map=None):
-    pair, key = (coin_map or DEFAULT_COINS)[coin]
+    coin_map = coin_map or DEFAULT_COINS
+    if coin not in coin_map:
+        raise ValueError(f"Unknown coin '{coin}'.")
+    pair, key = coin_map[coin]
     response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pair}', timeout=10)
     result = _kraken_result(response.json())
     return float(result[key]['c'][0])
@@ -269,6 +284,9 @@ def fetch_price(coin='BTC', coin_map=None):
 def fetch_prices(symbols, coin_map=None):
     """Fetch prices for several coins in one Kraken request."""
     coin_map = coin_map or DEFAULT_COINS
+    symbols = [c for c in symbols if c in coin_map]
+    if not symbols:
+        return {}
     pairs = ','.join(coin_map[coin][0] for coin in symbols)
     response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pairs}', timeout=10)
     result = _kraken_result(response.json())
@@ -278,6 +296,9 @@ def fetch_prices(symbols, coin_map=None):
 def fetch_tickers(symbols, coin_map=None):
     """Prices plus 24h change (vs today's opening price) for several coins."""
     coin_map = coin_map or DEFAULT_COINS
+    symbols = [c for c in symbols if c in coin_map]
+    if not symbols:
+        return {}
     pairs = ','.join(coin_map[coin][0] for coin in symbols)
     response = requests.get(f'https://api.kraken.com/0/public/Ticker?pair={pairs}', timeout=10)
     result = _kraken_result(response.json())

@@ -2268,7 +2268,7 @@ def strategy_to_python(record, coin_map=None):
             paper_trade.rsi_series, _indicator_series,
             _condition_series, backtest_strategy))
     lines = [
-        '"""' + strategy['name'].replace('\\', '/').replace('"', "'") +
+        '"""' + strategy['name'].replace(chr(0), '').replace('\\', '/').replace('"', "'") +
         ' - exported from the '
         'paper-trading simulator.',
         '',
