@@ -2009,7 +2009,10 @@ class PaperTradeCTkApp(ctk.CTk):
                 callback = self.ui_queue.get_nowait()
             except queue.Empty:
                 break
-            callback()
+            try:
+                callback()
+            except Exception as e:
+                self.set_status(f'Background task error: {e}', RED)
         updates = {}
         try:
             while True:
