@@ -123,7 +123,7 @@ def load_portfolio(path=None):
             return normalize_portfolio(_load_json_finite(f))
     except FileNotFoundError:
         return normalize_portfolio({'cash': STARTING_CASH, 'holdings': {}})
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         # A crash mid-save (or a hand-edit gone wrong) can leave the file
         # unreadable. save_portfolio keeps the previous good copy as
         # '<path>.bak', so fall back to that instead of crashing.
@@ -131,7 +131,7 @@ def load_portfolio(path=None):
         try:
             with open(backup, 'r') as f:
                 portfolio = normalize_portfolio(_load_json_finite(f))
-        except (FileNotFoundError, json.JSONDecodeError):
+        except (FileNotFoundError, json.JSONDecodeError, ValueError):
             raise ValueError(
                 f'{path} is corrupted and no readable backup ({backup}) '
                 'exists. Fix or delete the file to start over.')
@@ -206,14 +206,14 @@ def load_strategies(portfolio=None, portfolio_path=None, path=None):
         if not isinstance(saved, list):
             raise json.JSONDecodeError('not a list', '', 0)
         return saved
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         backup = path + '.bak'
         try:
             with open(backup, 'r') as f:
                 saved = _load_json_finite(f)
             if not isinstance(saved, list):
                 raise json.JSONDecodeError('not a list', '', 0)
-        except (FileNotFoundError, json.JSONDecodeError):
+        except (FileNotFoundError, json.JSONDecodeError, ValueError):
             raise ValueError(
                 f'{path} is corrupted and no readable backup ({backup}) '
                 'exists. Fix or delete the file to start over.')
@@ -1630,13 +1630,17 @@ def show_portfolio(portfolio):
         print(f"Reserved in limit buy orders: ${cash_reserved:,.2f}")
     for coin in sorted(holdings):
         amount = holdings[coin]
+        if coin not in prices:
+            print(f"{coin}: {amount:.8f} {coin} (no price - coin "
+                  f"removed from list; value excluded)")
+            continue
         value = amount * prices[coin]
         total += value
         print(f"{coin}: {amount:.8f} {coin} @ {format_price(prices[coin])} "
               f"= ${value:,.2f}")
     for coin in sorted(reserved_coins):
         amount = reserved_amount(portfolio, coin)
-        if amount > 0:
+        if amount > 0 and coin in prices:
             value = amount * prices[coin]
             total += value
             print(f"{coin} reserved in limit sell orders: {amount:.8f} {coin} "
@@ -1798,7 +1802,7 @@ def check_orders_and_alerts(portfolio, quiet=False):
             print(event)
     elif not quiet:
         summary = ', '.join(f"{coin} {format_price(prices[coin])}"
-                            for coin in coins)
+                            for coin in coins if coin in prices)
         print(f"Checked: {summary}. Nothing filled or triggered yet.")
     return events
 
