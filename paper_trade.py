@@ -1298,8 +1298,9 @@ def _report_rows(portfolio, prices):
         value = held * prices.get(coin, 0) if held > 0 else 0.0
         net = entry['out'] + value - entry['in']
         percent = (net / entry['in'] * 100) if entry['in'] else 0.0
-        rows.append([coin, entry['in'], entry['out'], value,
-                     entry['fees'], net, percent])
+        rows.append([coin + (' (no price - removed)' if missing
+                             else ''), entry['in'], entry['out'],
+                     value, entry['fees'], net, percent])
     return rows
 
 
