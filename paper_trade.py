@@ -1642,7 +1642,11 @@ def show_portfolio(portfolio):
               f"= ${value:,.2f}")
     for coin in sorted(reserved_coins):
         amount = reserved_amount(portfolio, coin)
-        if amount > 0 and coin in prices:
+        if amount > 0 and coin not in prices:
+            print(f"{coin} reserved in limit sell orders: "
+                  f"{amount:.8f} {coin} (no price - coin removed; "
+                  f"value excluded)")
+        elif amount > 0:
             value = amount * prices[coin]
             total += value
             print(f"{coin} reserved in limit sell orders: {amount:.8f} {coin} "
