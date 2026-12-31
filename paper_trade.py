@@ -351,14 +351,43 @@ def fetch_candles(coin, interval=60, coin_map=None):
     daily candles reach back about two years.
     """
     pair, key = (coin_map or DEFAULT_COINS)[coin]
-    response = requests.get(
-        f'https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval}', timeout=15)
-    candles = _kraken_result(response.json())[key]
-    return [{'time': int(c[0]), 'open': float(c[1]),
-             'high': float(c[2]), 'low': float(c[3]),
-             'close': float(c[4]),
-             'volume': float(c[6]) if len(c) > 6 else 0.0}
-            for c in candles]
+    store_path = os.path.join(
+        os.path.dirname(os.path.abspath(portfolio_path())),
+        'data', f'candles_{coin}_{interval}.json')
+    stored = {}
+    try:
+        with open(store_path) as f:
+            for c in json.load(f):
+                stored[c['time']] = c
+    except (OSError, ValueError, KeyError, TypeError):
+        stored = {}
+    # Retention: daily+ kept forever; 15m/30m one year;
+    # 1m/5m ninety days (chart fodder, not research data).
+    caps = {1: 90, 5: 90, 15: 365, 30: 365}
+    if interval in caps:
+        cutoff = time.time() - caps[interval] * 86400
+        stored = {t: c for t, c in stored.items() if t >= cutoff}
+    try:
+        response = requests.get(
+            f'https://api.kraken.com/0/public/OHLC?pair={pair}&interval={interval}', timeout=15)
+        candles = _kraken_result(response.json())[key]
+    except Exception:
+        if stored:
+            return [stored[t] for t in sorted(stored)]
+        raise
+    for c in candles:
+        stored[int(c[0])] = {
+            'time': int(c[0]), 'open': float(c[1]),
+            'high': float(c[2]), 'low': float(c[3]),
+            'close': float(c[4]),
+            'volume': float(c[6]) if len(c) > 6 else 0.0}
+    merged = [stored[t] for t in sorted(stored)]
+    try:
+        os.makedirs(os.path.dirname(store_path), exist_ok=True)
+        _atomic_write_json(merged, store_path)
+    except OSError:
+        pass
+    return merged
 
 
 def fetch_ohlc(coin, interval=60, coin_map=None):
