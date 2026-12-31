@@ -1294,6 +1294,7 @@ def _report_rows(portfolio, prices):
         entry = stats[coin]
         held = (portfolio['holdings'].get(coin, 0)
                 + reserved_amount(portfolio, coin))
+        missing = held > 0 and coin not in prices
         value = held * prices.get(coin, 0) if held > 0 else 0.0
         net = entry['out'] + value - entry['in']
         percent = (net / entry['in'] * 100) if entry['in'] else 0.0
@@ -1735,13 +1736,16 @@ def build_report(portfolio, prices):
         # Coin reserved by a pending limit sell is still owned.
         held = (portfolio['holdings'].get(coin, 0)
                 + reserved_amount(portfolio, coin))
+        missing = held > 0 and coin not in prices
         value = held * prices.get(coin, 0) if held > 0 else 0.0
         net = entry['out'] + value - entry['in']
         percent = (net / entry['in'] * 100) if entry['in'] else 0.0
         lines.append(
             f"{coin}: in ${entry['in']:,.2f}, out ${entry['out']:,.2f}, "
             f"held ${value:,.2f}, fees ${entry['fees']:,.2f} "
-            f"-> {'+' if net >= 0 else '-'}${abs(net):,.2f} ({percent:+.2f}%)")
+            f"-> {'+' if net >= 0 else '-'}${abs(net):,.2f} ({percent:+.2f}%)"
+            + (' (no price - coin removed; held value excluded)'
+               if missing else ''))
         total_in += entry['in']
         total_out += entry['out']
         total_value += value
