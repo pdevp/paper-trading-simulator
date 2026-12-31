@@ -2131,8 +2131,11 @@ class PaperTradeCTkApp(ctk.CTk):
 
             threading.Thread(target=_fetch, daemon=True).start()
         if key not in self.chart_cache:
+            _msg = ('Chart unavailable — retrying shortly'
+                    if time.time() < retry_after.get(key, 0)
+                    else 'Loading chart...')
             canvas.create_text(width // 2, height // 2, fill=MUTED,
-                               text='Loading chart...')
+                               text=_msg)
             return
         all_candles = self.chart_cache[key]
         candles = all_candles[-count:]
