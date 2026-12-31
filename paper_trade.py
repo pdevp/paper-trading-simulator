@@ -565,11 +565,11 @@ def place_limit_order(portfolio, kind, coin, dollars, limit_price):
     coin_map = get_coins(portfolio)
     if coin not in coin_map:
         raise ValueError(f"Unknown coin '{coin}'. Coins: {', '.join(coin_map)}")
+    dollars = round(dollars, 2)
     if dollars <= 0:
         raise ValueError("Limit order amount must be more than $0.")
     if limit_price <= 0:
         raise ValueError("Limit price must be more than $0.")
-    dollars = round(dollars, 2)
     order = {
         'id': portfolio['next_order_id'],
         'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
@@ -1132,6 +1132,9 @@ def record_value_snapshot(portfolio, prices, now=None,
     """
     normalize_portfolio(portfolio)
     held = {c for c, a in portfolio['holdings'].items() if a > 0}
+    held |= {o['coin'] for o in portfolio.get('orders', [])
+             if o.get('status') == 'pending'
+             and o.get('reserved_amount', 0) > 0}
     if held - set(prices):
         return None  # missing price would log a false crash dip
     now = now or datetime.now()

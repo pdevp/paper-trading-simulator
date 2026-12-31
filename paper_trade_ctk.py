@@ -3168,6 +3168,9 @@ class PaperTradeCTkApp(ctk.CTk):
             portfolio = self.load()
             held = {c for c, a in portfolio['holdings'].items()
                     if a > 0}
+            held |= {o['coin'] for o in portfolio.get('orders', [])
+                     if o.get('status') == 'pending'
+                     and o.get('reserved_amount', 0) > 0}
             if held - set(self.prices):
                 self.set_status(
                     'Prices still loading — wait for the first '

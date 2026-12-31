@@ -3129,3 +3129,18 @@ class TestAllFetchTimeouts(unittest.TestCase):
             self.assertIsNotNone(result)
             self.assertEqual(
                 get.call_args.kwargs.get('timeout'), expected)
+
+
+class TestReviewRegressions(unittest.TestCase):
+    def test_tiny_limit_order_rejected(self):
+        pf = pt.normalize_portfolio({'cash': 1000, 'holdings': {}})
+        with self.assertRaises(ValueError):
+            pt.place_limit_order(pf, 'buy', 'BTC', 0.004, 100)
+
+    def test_snapshot_skips_fully_reserved_missing_price(self):
+        pf = pt.normalize_portfolio({'cash': 0, 'holdings': {}})
+        pf['orders'] = [{'id': 1, 'kind': 'limit', 'type': 'sell',
+                         'coin': 'BTC', 'dollars': 100,
+                         'limit_price': 200, 'reserved_amount': 1.0,
+                         'status': 'pending'}]
+        self.assertIsNone(pt.record_value_snapshot(pf, {}))
