@@ -2095,6 +2095,7 @@ class PaperTradeCTkApp(ctk.CTk):
         self._chart_fetching = None
         if key not in self.chart_cache:
             self.set_status(f'Chart unavailable: {error}', RED)
+        self.draw_chart()  # user may have switched coin meanwhile
 
     def draw_chart(self):
         coin = self.coin_var.get()
@@ -2123,7 +2124,8 @@ class PaperTradeCTkApp(ctk.CTk):
                     data = fetch_candles(coin, interval=interval,
                                          coin_map=coin_map)
                 except Exception as e:
-                    self.after(0, lambda: self._chart_failed(key, e))
+                    self.after(0, lambda err=str(e):
+                               self._chart_failed(key, err))
                 else:
                     self.after(0, lambda: self._chart_loaded(key, data))
 
